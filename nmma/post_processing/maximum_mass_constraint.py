@@ -12,11 +12,11 @@ from matplotlib import pyplot as plt
 
 from ..core.base import (
     NMMALikelihood,
-    bilby_sampling,
     check_priors_and_likelihood_for_nmma,
 )
 from ..core.constants import MeV_per_fm3_to_Msun_per_km3, geom_msun_km, particle_mass
 from ..core.parsing import nmma_base_parsing
+from ..core.runners import bilby_sampling
 from ..eos.eos_likelihood import setup_tabulated_eos_priors
 from ..eos.eos_processing import EoSConverter, TabulatedEoSGenerator
 from .parser import maximum_mass_parser

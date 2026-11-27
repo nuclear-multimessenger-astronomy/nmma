@@ -20,11 +20,11 @@ if rank != 0:
 
 from bilby.core.prior import PriorDict
 
-from ..core.base import bilby_sampling
-from ..core.mpi_setup import pbilby_sampling
+from ..core.parsing import PARALLEL_SAMPLERS
+from ..core.runners import bilby_sampling, pbilby_sampling
 from ..core.utils import logger
 from .joint_likelihood import MultiMessengerLikelihood
-from .multi_parsing import create_nmma_analysis_parser, parse_analysis_args
+from .multi_parsing import _create_base_nmma_parser
 
 
 def analysis_runner(
@@ -39,7 +39,7 @@ def analysis_runner(
 
     Loads the data dump, rebuilds the priors and the likelihood from it, and
     samples with ``pbilby_sampling`` when ``args.sampler`` is ``"dynesty"``
-    and ``bilby_sampling`` otherwise.
+    or ``"pocomc"`` and ``bilby_sampling`` otherwise.
 
     Parameters
     ----------
@@ -99,14 +99,13 @@ def analysis_runner(
     if ifo_list is not None:
         meta_data["ifo_list"] = [ifo.__repr__() for ifo in ifo_list]
 
-    if args.sampler == "dynesty":
-        logger.info("Using dynesty sampler")
+    if args.sampler in PARALLEL_SAMPLERS:
+        logger.info(f"Using {args.sampler} sampler")
         return pbilby_sampling(
             likelihood,
             priors,
             args,
             data_dump.get("injection_parameters", None),
-            rank,
             plot=plot,
             meta_data=meta_data,
             **kwargs,
@@ -120,15 +119,10 @@ def analysis_runner(
 def nmma_analysis():
     """
     Entry point for ``nmma-analysis``.
-
-    Builds the parser with :func:`nmma.joint.multi_parsing.create_nmma_analysis_parser`,
-    parses the command line with
-    :func:`nmma.joint.multi_parsing.parse_analysis_args`, and calls
-    :func:`analysis_runner` with the parsed arguments as keyword arguments.
     """
     # Parse command line arguments
-    analysis_parser = create_nmma_analysis_parser(sampler="dynesty")
-    input_args = parse_analysis_args(analysis_parser)
+    analysis_parser = _create_base_nmma_parser()
+    input_args = analysis_parser.parse_args(args=None)
 
     # Run the analysis
     analysis_runner(**vars(input_args))
