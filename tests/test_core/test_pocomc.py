@@ -1,15 +1,11 @@
-from pathlib import Path
-
 import numpy as np
 import pytest
 import torch
 from bilby.core.prior import PriorDict, Uniform
 from pocomc_bilby.plugin import PocoMC as BilbyPocoMC
 from pocomc_bilby.prior import PriorWrapper
-from test_parallel_setup import (
-    NMMASamplerTestContainer,
-    needs_mpirun,
-)
+from test_parallel_sampler import NMMASamplerTestContainer
+from test_runners import needs_mpirun
 
 from nmma.core.pocomc import NMMAPocoMCSampler, PocoMC, StopSampling
 
@@ -74,7 +70,6 @@ class TestNMMAPocoMCSampler:
 class TestPocoMC(NMMASamplerTestContainer):
     sampler_class = PocoMC
     bilby_class = BilbyPocoMC
-    outdir = Path(__file__).with_name("pocomc_outdir")
     mpi_pool_kind = "IdlingMPIPool"
     deviations_from_bilby = dict(
         evaluate_constraints_in_prior=False,

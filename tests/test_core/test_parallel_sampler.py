@@ -9,67 +9,35 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import psutil
 import pytest
-from bilby.core.likelihood import Likelihood
+import test_runners
 from bilby.core.prior import PriorDict, Uniform
 from bilby.core.result import Result, read_in_result
 from bilby.core.sampler.dynesty import Dynesty as BilbyDynesty
 from bilby.core.utils import random as bilby_random
+from test_runners import (
+    N_LOCAL_PROCESSES,
+    N_MPI_RANKS,
+    RUN_TIMEOUT,
+    BoundedGaussianLikelihood,
+    assert_succeeded,
+    needs_mpirun,
+)
 
-from nmma.core.parallel_setup import (
+from nmma.core import parallel_sampler
+from nmma.core.parallel_sampler import (
     Dynesty,
     NMMASampler,
-    build_pool_worker,
-    pbilby_sampling,
-    process_mpi_kwargs,
+    pooled_log_likelihood,
+    pooled_prior_transform,
+    sampler_settings_from_args,
+    set_pool_worker,
     time_storage,
 )
+from nmma.core.runners import build_pool_worker
 
-N_PHYSICAL_CORES = psutil.cpu_count(logical=False) or 1
-MIN_MPI_RANKS = 3
-MAX_MPI_RANKS = 6
-N_MPI_RANKS = max(MIN_MPI_RANKS, min(N_PHYSICAL_CORES, MAX_MPI_RANKS))
-# local processes, as many as the pool workers under mpirun
-N_LOCAL_PROCESSES = N_MPI_RANKS - 1
-RUN_TIMEOUT = 600
-needs_mpirun = pytest.mark.skipif(
-    shutil.which("mpirun") is None or N_PHYSICAL_CORES < N_MPI_RANKS,
-    reason=f"needs mpirun with {N_MPI_RANKS} slots (physical cores)",
-)
-
-
-class BoundedGaussianLikelihood(Likelihood):
-    """Gaussian log-likelihood in x, returning ``outside_value`` instead for
-    x < ``cut`` (like a likelihood constraint), so that the rejection of bad
-    values has something real to act on."""
-
-    meta_data = {}
-
-    def __init__(
-        self, mean: float, sigma: float, cut: float, outside_value: float = -np.inf
-    ):
-        super().__init__()
-        self.mean = mean
-        self.sigma = sigma
-        self.cut = cut
-        self.outside_value = outside_value
-
-    def log_likelihood(self, parameters=None) -> float:
-        if parameters["x"] < self.cut:
-            return self.outside_value
-        return -0.5 * ((parameters["x"] - self.mean) / self.sigma) ** 2
-
-    def noise_log_likelihood(self) -> float:
-        return 0.0
-
-    def posterior_conversion(self, posterior):
-        return posterior
-
-
-def assert_succeeded(completed: subprocess.CompletedProcess, err_tail=2000) -> None:
-    """The run in ``completed`` exited with 0; shows its stderr otherwise."""
-    assert completed.returncode == 0, completed.stderr[-err_tail:]
+# the script running pbilby_sampling for the runs of the sampler tests
+RUNNER_SCRIPT = Path(__file__).with_name("test_runners.py")
 
 
 class TestTimeStorage:
@@ -87,78 +55,39 @@ class TestTimeStorage:
         assert self.add(*self.summands) == sum(self.summands)
 
 
-class TestBuildPoolWorker:
-    """The pool worker, against a small real prior and likelihood, which the
-    tests of the samplers share."""
+class TestPoolFunctions:
+    """The pool functions evaluate the worker set by set_pool_worker."""
 
-    seed = 1
-    parameter_names = ["x", "phi", "psi"]
+    parameters = dict(x=0.2)
+    unit_value = 0.25
+    likelihood_kwargs = dict(mean=0.3, sigma=0.1, cut=-0.5)
     x_range = (-1.0, 1.0)
-    # BoundedGaussianLikelihood: Gaussian in x, and outside_value below x_cut
-    x_mean = 0.3
-    x_sigma = 0.1
-    x_cut = -0.5
-    label = "worker_test"
-    outdir = Path(__file__).with_name("pool_worker_outdir")
-    termination_signals = (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1)
-
-    @classmethod
-    def setup_class(cls) -> None:
-        # one Namespace per test class, built from the class's own outdir,
-        # which starts empty and is shared by the tests of the class
-        cls.args = Namespace(outdir=str(cls.outdir), label=cls.label)
-        shutil.rmtree(cls.outdir, ignore_errors=True)
-
-    @classmethod
-    def teardown_class(cls) -> None:
-        shutil.rmtree(cls.outdir, ignore_errors=True)
 
     def setup_method(self) -> None:
-        # handlers installed by a test must not outlive it
         self.original_handlers = {
-            s: signal.getsignal(s) for s in self.termination_signals
+            s: signal.getsignal(s) for s in parallel_sampler.TERMINATION_SIGNALS
         }
-        self.prior = self.build_prior(self.x_range)
-        self.likelihood_kwargs = dict(
-            mean=self.x_mean, sigma=self.x_sigma, cut=self.x_cut
-        )
+        self.prior = PriorDict(dict(x=Uniform(*self.x_range, name="x")))
         self.likelihood = BoundedGaussianLikelihood(**self.likelihood_kwargs)
-        self.worker = build_pool_worker(
-            self.args, self.prior, self.likelihood, injection_parameters=None
-        )
-        self.rstate = np.random.default_rng(self.seed)
+        args = Namespace(outdir=str(self.outdir), label="pool")
+        set_pool_worker(build_pool_worker(args, self.prior, self.likelihood, None))
 
     def teardown_method(self) -> None:
+        set_pool_worker(None)
         for signum, handler in self.original_handlers.items():
             signal.signal(signum, handler)
 
-    def build_prior(self, x_range: tuple[float, float]) -> PriorDict:
-        """Uniform prior over ``parameter_names``: x in ``x_range``, with a
-        periodic phi and a reflective psi."""
-        x, phi, psi = self.parameter_names
-        return PriorDict(
-            {
-                x: Uniform(*x_range, name=x),
-                phi: Uniform(0.0, 2 * np.pi, name=phi, boundary="periodic"),
-                psi: Uniform(0.0, np.pi, name=psi, boundary="reflective"),
-            }
-        )
+    def test_pooled_log_likelihood(self) -> None:
+        theta = np.array(list(self.parameters.values()))
+        expected = self.likelihood.log_likelihood(self.parameters)
+        assert pooled_log_likelihood(theta) == pytest.approx(expected)
 
-    def test_setup(self) -> None:
-        assert self.worker.outdir == str(self.outdir)
-        assert self.worker.label == self.label
-        assert self.worker._search_parameter_keys == self.parameter_names
-
-    def test_meta_data_holds_likelihood_meta_data(self) -> None:
-        # compared by bilby with the meta data of a cached result
-        assert self.worker.meta_data == dict(likelihood=self.likelihood.meta_data)
-
-    def test_termination_signal_handlers(self) -> None:
-        for signum in self.termination_signals:
-            assert signal.getsignal(signum) == signal.SIG_IGN
+    def test_pooled_prior_transform(self) -> None:
+        transformed = pooled_prior_transform(np.array([self.unit_value]))
+        assert transformed == pytest.approx([self.prior["x"].rescale(self.unit_value)])
 
 
-class NMMASamplerTestContainer(TestBuildPoolWorker):
+class NMMASamplerTestContainer(test_runners.PoolWorkerSetup):
     """Tests of NMMASampler behaviour, run through its concrete subclasses.
 
     The runs in subprocesses are described by ``self.runs`` and started on
@@ -208,10 +137,6 @@ class NMMASamplerTestContainer(TestBuildPoolWorker):
     def setup_method(self) -> None:
         super().setup_method()
         self.sampler = self.build_sampler()
-        # the runs, by name: ``run`` is one of the three paths, ``starts_from``
-        # a run whose files it continues (its checkpoint is copied unless both
-        # share the label), and the rest are overrides of the run's arguments;
-        # the label defaults to the name
         self.runs = dict(
             mpi=dict(run=self.run_under_mpi),
             mpi_rerun=dict(run=self.run_under_mpi, starts_from="mpi", label="mpi"),
@@ -233,12 +158,12 @@ class NMMASamplerTestContainer(TestBuildPoolWorker):
     def build_sampler(
         self, sampler_overrides: dict | None = None, **arg_overrides
     ) -> NMMASampler:
-        """The sampler as ``run_sampler`` builds it on the master, from
+        """The sampler as ``run_pooled_sampler`` builds it on the master, from
         ``self.args`` overridden by ``arg_overrides``, and its
         ``sampler_kwargs`` updated by ``sampler_overrides``."""
         args = Namespace(**(vars(self.args) | arg_overrides))
         args.sampler_kwargs = args.sampler_kwargs | (sampler_overrides or {})
-        run_control_kwargs, sampler_kwargs = process_mpi_kwargs(args)
+        run_control_kwargs, sampler_kwargs = sampler_settings_from_args(args)
         return self.sampler_class(
             args,
             self.prior,
@@ -272,7 +197,7 @@ class NMMASamplerTestContainer(TestBuildPoolWorker):
     ) -> subprocess.CompletedProcess:
         config = self.run_config(prior, arg_overrides)
         return subprocess.run(
-            ["mpirun", "-n", str(N_MPI_RANKS), sys.executable, __file__, config],
+            ["mpirun", "-n", str(N_MPI_RANKS), sys.executable, RUNNER_SCRIPT, config],
             capture_output=True,
             text=True,
             timeout=RUN_TIMEOUT,
@@ -283,7 +208,7 @@ class NMMASamplerTestContainer(TestBuildPoolWorker):
     ) -> subprocess.CompletedProcess:
         config = self.run_config(None, arg_overrides | dict(cpus=cpus))
         return subprocess.run(
-            [sys.executable, __file__, config],
+            [sys.executable, RUNNER_SCRIPT, config],
             capture_output=True,
             text=True,
             timeout=RUN_TIMEOUT,
@@ -371,7 +296,7 @@ class NMMASamplerTestContainer(TestBuildPoolWorker):
 
     def test_default_sampler_kwargs_match_bilby(self) -> None:
         sampler = self.build_sampler(sampler_kwargs={})
-        _, sampler_kwargs = process_mpi_kwargs(sampler.args)
+        _, sampler_kwargs = sampler_settings_from_args(sampler.args)
         sampler_kwargs = sampler.add_cli_sampler_kwargs(sampler_kwargs)
         bilby_sampler = self.bilby_class(
             self.likelihood,
@@ -513,7 +438,6 @@ class NMMASamplerTestContainer(TestBuildPoolWorker):
 class TestDynesty(NMMASamplerTestContainer):
     sampler_class = Dynesty
     bilby_class = BilbyDynesty
-    outdir = Path(__file__).with_name("dynesty_outdir")
     instance_bound_settings = ("print_func",)
     deviations_from_bilby = dict(sample="acceptance-walk")
     nlive = 50
@@ -532,6 +456,7 @@ class TestDynesty(NMMASamplerTestContainer):
             assert ((unit >= 0.0) & (unit <= 1.0)).all()
 
     def test_boundaries_reach_dynesty_via_bilby(self) -> None:
+        # NOTE: This will likely fail in bilby 3.0 / dynesty 3.2
         bilby_init_kwargs = self.sampler.sampler_init_kwargs
         assert bilby_init_kwargs["periodic"] == [self.parameter_names.index("phi")]
         assert bilby_init_kwargs["reflective"] == [self.parameter_names.index("psi")]
@@ -561,36 +486,3 @@ class TestDynesty(NMMASamplerTestContainer):
             self.args, self.prior, nan_likelihood, injection_parameters=None
         )
         self.assert_initial_points_valid(nan_worker)
-
-
-@needs_mpirun
-class TestIdlingMPIPool:
-    def test_map(self) -> None:
-        # just do a very silly test of the mapping
-        tasks = [-1, -2, -3, -4, -5]
-        script = (
-            "from nmma.core.parallel_setup import IdlingMPIPool\n"
-            "with IdlingMPIPool() as pool:\n"
-            f"    print(pool.map(abs, {tasks}))\n"
-        )
-
-        completed = subprocess.run(
-            ["mpirun", "-n", str(N_MPI_RANKS), sys.executable, "-c", script],
-            capture_output=True,
-            text=True,
-            timeout=RUN_TIMEOUT,
-        )
-        assert_succeeded(completed)
-        assert completed.stdout.strip() == str([abs(t) for t in tasks])
-
-
-if __name__ == "__main__":
-    # executed by every rank of NMMASamplerTestContainer.run_under_mpi, or by the
-    # master of NMMASamplerTestContainer.run_with_processes
-    config = json.loads(sys.argv[1])
-    pbilby_sampling(
-        BoundedGaussianLikelihood(**config["likelihood_kwargs"]),
-        PriorDict.from_json(config["prior_file"]),
-        Namespace(**config["args"]),
-        None,
-    )
