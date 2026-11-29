@@ -131,6 +131,10 @@ def read_injection_file(file):
         inj_file = file.injection_file
     else:
         inj_file = file
+    suffix = Path(inj_file).suffix
+    if suffix in (".dat", ".csv"):
+        # plain tables of injections, e.g. from GW simulations
+        return pd.read_csv(inj_file, sep=r"\s+" if suffix == ".dat" else ",")
     with open(inj_file, "r") as f:
         injection_dict = json.load(f, object_hook=decode_bilby_json)
     return injection_dict["injections"]

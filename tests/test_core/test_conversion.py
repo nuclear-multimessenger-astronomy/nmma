@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -5,12 +7,19 @@ from astropy import units as u
 from astropy.cosmology import Planck15, z_at_value
 from bilby.core.prior import DeltaFunction, PriorDict, Uniform
 from bilby.gw.prior import UniformComovingVolume
+from helpers import eos_macro_tables
 
 from nmma.core.constants import default_cosmology, set_cosmology
 from nmma.core.conversion import (
     BNSEjectaFitting,
     CosmologyConverter,
+    DisjointMassGrid,
     KilonovaEjectaFitting,
+    MassGrid,
+    ascending,
+    eos_to_system_parameters,
+    interpolate_on_mass_nodes,
+    lagrange_stencil,
 )
 
 
@@ -293,6 +302,313 @@ class TestCosmologyConverter:
         assert result_2["luminosity_distance"] != pytest.approx(
             self.true_distance(self.standard_z)
         )
+
+
+class TestEoSToSystemParameters:
+    """Component properties from EOS values at their masses, here looked up
+    linearly in mass on the first test EOS."""
+
+    mass_1_source = np.array([1.2, 1.4, 1.9, 2.1])
+    mass_2_source = np.array([1.1, 1.3, 1.25, 1.0])
+    spins = np.array([0.0, 0.1, 0.25, 0.35])
+    above_spin_limit = 0.45  # above the default chi_lim
+    mass_below_table = 0.1
+    supramassive_factor = 1.02  # times M_tov
+
+    @classmethod
+    def setup_class(cls):
+        cls.table = eos_macro_tables()[0]
+        cls.tov_mass = cls.table[1].max()
+        cls.m_source = np.stack([cls.mass_1_source, cls.mass_2_source], axis=-1)
+        cls.chi = np.stack([cls.spins, cls.spins[::-1]], axis=-1)
+        cls.radius, cls.ln_lam = cls.table_values(cls.m_source)
+
+    @classmethod
+    def table_values(cls, m_source):
+        "Radius and ln Lambda of the table at ``m_source``, 0 and -inf outside"
+        radii, masses, ln_lams = cls.table
+        radius = np.interp(m_source, masses, radii, left=0.0, right=0.0)
+        ln_lam = np.interp(m_source, masses, ln_lams, left=-np.inf, right=-np.inf)
+        return radius, ln_lam
+
+    def test_neutron_stars_keep_their_values(self) -> None:
+        lambdas, radii, is_ns = eos_to_system_parameters(
+            self.radius, self.ln_lam, self.m_source, self.chi, self.tov_mass
+        )
+        np.testing.assert_array_equal(lambdas, np.exp(self.ln_lam))
+        np.testing.assert_array_equal(radii, self.radius)
+        assert np.all(is_ns == 1)
+
+    def test_black_holes_have_no_values(self) -> None:
+        chi = self.chi.copy()
+        chi[:, 1] = self.above_spin_limit
+        m_max = self.supramassive_factor * self.mass_1_source[:, None]
+        # every first component exactly at its maximum mass
+        m_max[:, 0] = self.mass_1_source
+        lambdas, radii, is_ns = eos_to_system_parameters(
+            self.radius, self.ln_lam, self.m_source, chi, m_max
+        )
+        assert np.all(is_ns == 0)
+        assert np.all(lambdas == 0.0)
+        assert np.all(radii == 0.0)
+
+    def test_values_outside_the_eos_vanish(self) -> None:
+        "Masses outside the EOS remain flagged as NS, with lambda and radius 0"
+        m_source = np.array([self.mass_below_table, self.mass_2_source[0]])
+        radius, ln_lam = self.table_values(m_source)
+        lambdas, radii, is_ns = eos_to_system_parameters(
+            radius, ln_lam, m_source, np.zeros(2), self.tov_mass
+        )
+        assert (lambdas[0], radii[0], is_ns[0]) == (0.0, 0.0, 1)
+        assert lambdas[1] > 0.0
+
+
+class MassGridTestContainer:
+    """Behaviour every mass grid must provide; run through the concrete test classes.
+    Subclasses define ``make_grid`` and set ``self.tov_masses``,
+    ``self.query_masses`` (inside every grid) and ``self.outside_masses`` before
+    calling this setup_method."""
+
+    interpolations = ("linear", "quadratic")
+    seed = 42
+
+    def setup_method(self) -> None:
+        self.grid = self.make_grid()
+        self.grids = {
+            name: self.make_grid(interpolation=name) for name in self.interpolations
+        }
+        self.grid_masses = self.grid.masses(self.tov_masses)
+        self.node_indices = np.arange(self.grid.n_points)
+        self.rng = np.random.default_rng(self.seed)
+        self.radii = self.rng.normal(size=self.grid_masses.shape)
+        self.ln_lams = self.rng.normal(size=self.grid_masses.shape)
+        # as provided by the EoSGenerators, shape (n_eos, 2, n_points)
+        self.curves = np.stack([self.radii, self.ln_lams], axis=1)
+        # one table: the grid curves of the largest TOV mass
+        self.table_masses = self.grid_masses[-1]
+        self.table_curves = self.curves[-1]
+
+    def test_masses_span_m_min_to_tov_mass(self) -> None:
+        assert self.grid_masses.shape == (len(self.tov_masses), self.grid.n_points)
+        assert self.grid_masses[:, 0] == pytest.approx(self.grid.m_min)
+        assert self.grid_masses[:, -1] == pytest.approx(self.tov_masses)
+        assert np.all(np.diff(self.grid_masses, axis=-1) > 0)
+
+    def test_grid_index_inverts_masses(self) -> None:
+        index, outside = self.grid.grid_index(self.grid_masses, self.tov_masses)
+        assert index == pytest.approx(np.broadcast_to(self.node_indices, index.shape))
+        assert not outside.any()
+
+    def test_grid_index_flags_masses_outside(self) -> None:
+        _, outside = self.grid.grid_index(self.outside_masses, self.tov_masses)
+        assert outside.all()
+
+    def test_config_round_trip(self) -> None:
+        rebuilt = MassGrid.from_config(self.grid.config())
+        assert type(rebuilt) is type(self.grid)
+        assert rebuilt.config() == self.grid.config()
+        assert rebuilt.masses(self.tov_masses) == pytest.approx(self.grid_masses)
+
+    def test_interpolate_reproduces_grid_values(self) -> None:
+        for grid in self.grids.values():
+            radii, ln_lams = grid.interpolate(
+                self.grid_masses, self.tov_masses, self.curves
+            )
+            assert radii == pytest.approx(self.radii)
+            assert ln_lams == pytest.approx(self.ln_lams)
+
+    def test_interpolate_shares_masses_between_eos(self) -> None:
+        shared = np.broadcast_to(
+            self.query_masses, (len(self.tov_masses), len(self.query_masses))
+        )
+        values = self.grid.interpolate(self.query_masses, self.tov_masses, self.curves)
+        expected = self.grid.interpolate(shared, self.tov_masses, self.curves)
+        assert values.shape == (2,) + shared.shape
+        np.testing.assert_array_equal(values, expected)
+
+    def test_interpolate_is_nan_outside(self) -> None:
+        for grid in self.grids.values():
+            values = grid.interpolate(self.outside_masses, self.tov_masses, self.curves)
+            assert np.isnan(values).all()
+
+    def test_curves_are_interpolated_independently(self) -> None:
+        for grid in self.grids.values():
+            values = grid.interpolate(self.query_masses, self.tov_masses, self.curves)
+            for j in range(self.curves.shape[1]):
+                (single,) = grid.interpolate(
+                    self.query_masses, self.tov_masses, self.curves[:, j : j + 1]
+                )
+                np.testing.assert_array_equal(values[j], single)
+
+    def test_tov_masses_match_shape(self) -> None:
+        tov_masses = np.concatenate([self.tov_masses, self.tov_masses])
+        for wrong in (tov_masses, self.tov_masses[:1]):
+            with pytest.raises(ValueError):
+                self.grid.interpolate(self.query_masses, wrong, self.curves)
+
+    def test_resample_reproduces_grid_curves(self) -> None:
+        "The TOV mass of a table is its last node mass, so grid curves stay the same"
+        for grid in self.grids.values():
+            values = grid.resample(self.table_masses, *self.table_curves)
+            assert values == pytest.approx(self.table_curves)
+
+
+class TestMassGrid(MassGridTestContainer):
+    n_points = 20
+    m_min = 1.0
+    power = 1.5
+    n_mass_samples = 30
+    emulator_grid_config = {"n_points": 40, "m_min": 1.0, "power": 2.0}
+    invalid_interpolation = "cubic"
+
+    def make_grid(self, **kwargs) -> MassGrid:
+        return MassGrid(self.n_points, self.m_min, self.power, **kwargs)
+
+    def setup_method(self) -> None:
+        self.tov_masses = np.array([2.1, 2.6])
+        self.query_masses = np.array([1.0, 1.03, 1.4, 1.95, 2.09])
+        self.outside_masses = np.array([0.9, 2.7])
+        super().setup_method()
+
+    def test_from_n_mass_samples(self) -> None:
+        grid = MassGrid.from_n_mass_samples(self.n_mass_samples)
+        assert type(grid) is MassGrid
+        expected = np.linspace(1.0, self.tov_masses, self.n_mass_samples, axis=-1)
+        assert grid.masses(self.tov_masses) == pytest.approx(expected)
+
+    def test_from_config_detects_power_grid(self) -> None:
+        grid = MassGrid.from_config(self.emulator_grid_config)
+        assert type(grid) is MassGrid
+        assert grid.n_points == self.emulator_grid_config["n_points"]
+
+    def test_interpolation_sets_the_order(self) -> None:
+        for interpolation, grid in self.grids.items():
+            assert grid._order == MassGrid.interpolation_orders[interpolation]
+        with pytest.raises(ValueError):
+            MassGrid(interpolation=self.invalid_interpolation)
+
+    def test_node_interpolation_matches_grid_on_turnover_grid(self) -> None:
+        "A power-2 grid is uniform in sqrt(M_tov - m), so both interpolations agree"
+        for interpolation in self.interpolations:
+            grid = MassGrid(
+                self.n_points, self.m_min, power=2.0, interpolation=interpolation
+            )
+            masses = grid.masses(self.tov_masses)
+            on_grid = grid.interpolate(self.query_masses, self.tov_masses, self.curves)
+            for i, (node_masses, curves) in enumerate(zip(masses, self.curves)):
+                on_nodes = interpolate_on_mass_nodes(
+                    self.query_masses, node_masses, *curves, order=grid._order
+                )
+                assert on_nodes == pytest.approx(on_grid[:, i], nan_ok=True)
+
+
+class TestDisjointMassGrid(MassGridTestContainer):
+    n_low = 8
+    n_high = 12
+    split_value = 1.8
+    m_min = 1.0
+    default_split_value = 2.0
+
+    def make_grid(self, **kwargs) -> DisjointMassGrid:
+        return DisjointMassGrid(self.n_low, self.n_high, self.split_value, **kwargs)
+
+    def setup_method(self) -> None:
+        # the first TOV mass lies below the split value -> equally spaced fallback
+        self.tov_masses = np.array([1.7, 2.1, 2.6])
+        self.query_masses = np.array([1.0, 1.25, 1.5, 1.69])
+        self.outside_masses = np.array([0.9, 2.7])
+        super().setup_method()
+
+    def test_from_n_mass_samples(self) -> None:
+        grid = MassGrid.from_n_mass_samples((self.n_low, self.n_high))
+        assert type(grid) is DisjointMassGrid
+        assert grid.split_value == self.default_split_value
+        grid = MassGrid.from_n_mass_samples((self.n_low, self.n_high, self.split_value))
+        assert grid.config() == self.grid.config()
+
+    def test_interpolation_is_passed_on(self) -> None:
+        for interpolation, grid in self.grids.items():
+            assert grid._order == MassGrid.interpolation_orders[interpolation]
+            assert grid.power == 1.0
+
+    def test_masses_match_former_disjoint_construction(self) -> None:
+        tov_mass = self.tov_masses[-1]
+        low = np.linspace(self.m_min, self.split_value, self.n_low)
+        high_steps = np.arange(1, self.n_high + 1) / self.n_high
+        high = self.split_value + (tov_mass - self.split_value) * high_steps
+        assert self.grid.masses(tov_mass) == pytest.approx(np.concatenate([low, high]))
+
+    def test_fallback_below_split_value(self) -> None:
+        tov_mass = self.tov_masses[0]
+        expected = np.linspace(self.m_min, tov_mass, self.n_low + self.n_high)
+        assert self.grid.masses(tov_mass) == pytest.approx(expected)
+
+    def test_grid_index_is_linear_in_mass_between_nodes(self) -> None:
+        "Midpoints in mass between grid points lie halfway between their indices"
+        tov_masses = self.tov_masses[-1:]
+        masses = self.grid.masses(tov_masses[0])
+        midpoints = 0.5 * (masses[1:] + masses[:-1])
+        (index,), _ = self.grid.grid_index(midpoints, tov_masses)
+        assert index == pytest.approx(self.node_indices[:-1] + 0.5)
+
+
+class TestMassNodeInterpolation:
+    """Interpolation of one EOS table on its node masses (interpolate_on_mass_nodes,
+    lagrange_stencil) and the validation of node masses (ascending)."""
+
+    orders = (1, 2)
+    # polynomials in sqrt(M_tov - m) that each order reproduces exactly
+    exact_polynomials = {1: (11.0, 2.0), 2: (11.0, 2.0, -0.5)}
+    seed = 42
+
+    def setup_method(self) -> None:
+        self.node_masses = np.array([0.8, 1.1, 1.5, 1.8, 2.0, 2.1, 2.15])
+        self.m_tov = self.node_masses[-1]
+        self.query_masses = np.array([0.8, 1.0, 1.4, 1.95, 2.12, 2.15])
+        self.outside_masses = np.array([0.5, 2.2])
+        self.rng = np.random.default_rng(self.seed)
+        self.curves = self.rng.normal(size=(2, len(self.node_masses)))
+        self.rising = np.array([1.0, 1.5, 2.0, 2.2])
+
+    def test_node_values_are_reproduced(self) -> None:
+        for order in self.orders:
+            values = interpolate_on_mass_nodes(
+                self.node_masses, self.node_masses, *self.curves, order=order
+            )
+            assert values == pytest.approx(self.curves)
+
+    def test_nan_outside_the_table_without_warnings(self) -> None:
+        for order in self.orders:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error")
+                values = interpolate_on_mass_nodes(
+                    self.outside_masses, self.node_masses, *self.curves, order=order
+                )
+            assert np.isnan(values).all()
+
+    def test_node_masses_must_be_one_ascending_table(self) -> None:
+        stacked = np.stack([self.node_masses, self.node_masses])
+        for node_masses in (stacked, self.node_masses[::-1]):
+            with pytest.raises(ValueError):
+                interpolate_on_mass_nodes(self.query_masses, node_masses, *self.curves)
+
+    def test_lagrange_weights_sum_to_one(self) -> None:
+        nodes = -np.sqrt(self.m_tov - self.node_masses)
+        x = -np.sqrt(self.m_tov - self.query_masses)
+        for order in self.orders:
+            indices, weights = lagrange_stencil(nodes, x, order + 1)
+            assert indices.shape == weights.shape == (len(x), order + 1)
+            assert weights.sum(axis=-1) == pytest.approx(1.0)
+
+    def test_ascending(self) -> None:
+        assert ascending(self.rising)
+        assert not ascending(self.rising[::-1])
+        gap = self.rising.copy()
+        gap[1] = np.nan
+        flat = self.rising.copy()
+        flat[1] = flat[0]
+        for masses in (gap, flat, self.rising[:1]):
+            assert not ascending(masses)
 
 
 class TestBNSEjectaFitting:
