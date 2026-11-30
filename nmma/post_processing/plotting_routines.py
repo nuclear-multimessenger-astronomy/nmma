@@ -721,3 +721,31 @@ def plot_R14_trend(args):
     fig.tight_layout()
     # fig.subplots_adjust(hspace=0.1)
     plt.savefig(f"{args.outdir}/R14_trend_GW_EM_{args.label}.pdf", bbox_inches="tight")
+
+
+def plot_mtov_constraint(mtov, save):
+    """
+    Plot the posterior of the TOV mass and print its median and 90% credible interval.
+
+    Parameters
+    ----------
+    mtov : array
+        TOV masses
+    save : Path or str
+        Output path
+
+    Returns
+    -------
+    matplotlib.figure.Figure
+    """
+    low, med, high = np.quantile(mtov, [0.05, 0.5, 0.95])
+    print(f"TOV mass: {med:.3f} (+{high - med:.3f} / -{med - low:.3f}) Msun (90% CI)")
+
+    fig, ax = plt.subplots()
+    ax.hist(mtov, bins=30, density=True, histtype="step")
+    for val in (low, med, high):
+        ax.axvline(val, color="k", linestyle="--" if val != med else "-")
+    ax.set_xlabel(r"$M_{\rm TOV}\,[M_\odot]$")
+    ax.set_ylabel("probability density")
+    fig.savefig(save, bbox_inches="tight")
+    return fig

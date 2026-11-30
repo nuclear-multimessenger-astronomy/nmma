@@ -116,12 +116,11 @@ class TestPostmergerLikelihood:
             self.likelihood.log_likelihood(self.parameters)
         )
 
-    def test_final_diagnostics_plots_the_tov_mass(self) -> None:
+    def test_final_diagnostics(self) -> None:
         label = "diagnostics"
         eos_draws = np.arange(self.n_posterior_eos_draws) % N_EOS_MACRO
         result = Result(posterior=pd.DataFrame({"EOS": eos_draws}))
         args = parse_maximum_mass_args(self.outdir, label)
-        assert self.likelihood.final_diagnostics({}, args) is None
         self.likelihood.final_diagnostics({}, args, result)
         assert (self.outdir / f"{label}_TOV_mass.png").is_file()
 

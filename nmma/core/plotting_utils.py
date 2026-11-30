@@ -8,11 +8,11 @@ from matplotlib import pyplot as plt
 from matplotlib.colors import LinearSegmentedColormap
 
 if shutil.which("latex") is None:
-    matplotlib.rcParams["text.usetex"] = True
+    matplotlib.rcParams["text.usetex"] = False
     matplotlib.rcParams["mathtext.fontset"] = "stix"
 else:
-    matplotlib.rcParams["text.usetex"] = False
-    matplotlib.rcParams["backend"] = "pdf"
+    matplotlib.rcParams["text.usetex"] = True
+    # matplotlib.rcParams["backend"] = "pdf"
 
 
 def fig_setup():

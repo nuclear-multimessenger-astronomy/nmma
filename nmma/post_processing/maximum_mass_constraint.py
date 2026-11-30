@@ -8,7 +8,6 @@ import scipy.integrate
 import scipy.stats
 from bilby.core.likelihood import Likelihood
 from bilby.core.prior import PriorDict
-from matplotlib import pyplot as plt
 
 from ..core.base import (
     NMMALikelihood,
@@ -20,6 +19,7 @@ from ..core.runners import bilby_sampling
 from ..eos.eos_likelihood import setup_tabulated_eos_priors
 from ..eos.eos_processing import EoSConverter, TabulatedEoSGenerator
 from .parser import maximum_mass_parser
+from .plotting_routines import plot_mtov_constraint
 
 
 def baryonic_Kepler_mass(mTOV, R_14, ratio_R, delta):
@@ -284,21 +284,9 @@ class PostmergerLikelihood(Likelihood):
         """
         if result is None:
             return None
-        _, _, mTOV = self.eos_converter.generator({"EOS": result.posterior["EOS"]})
-        low, med, high = np.quantile(mTOV, [0.05, 0.5, 0.95])
-        print(
-            f"TOV mass: {med:.3f} (+{high - med:.3f} / -{med - low:.3f}) Msun (90% CI)"
-        )
-
-        fig, ax = plt.subplots()
-        ax.hist(mTOV, bins=30, density=True, histtype="step")
-        for val in (low, med, high):
-            ax.axvline(val, color="k", linestyle="--" if val != med else "-")
-        ax.set_xlabel(r"$M_{\rm TOV}\,[M_\odot]$")
-        ax.set_ylabel("probability density")
+        _, _, mtov = self.eos_converter.generator({"EOS": result.posterior["EOS"]})
         save = Path(args.outdir) / f"{args.label}_TOV_mass.png"
-        fig.savefig(save, bbox_inches="tight")
-        return fig
+        return plot_mtov_constraint(mtov, save)
 
 
 def setup_postmerger_priors(prior, Neos, use_M_max=False):
