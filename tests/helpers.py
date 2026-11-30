@@ -18,6 +18,7 @@ from nmma.core.conversion import MassGrid
 REPO_DIR = Path(__file__).resolve().parents[1]
 DATA_DIR = REPO_DIR / "tests" / "data"
 PRIOR_DIR = REPO_DIR / "priors"
+MODELS_DIR = REPO_DIR / "nmma_models"
 EXAMPLE_DIR = REPO_DIR / "example_files"
 EOS_MACRO_DIR = DATA_DIR / "eos_macro"
 EOS_MICRO_DIR = DATA_DIR / "eos_micro"

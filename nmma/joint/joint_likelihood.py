@@ -1,14 +1,12 @@
 import numpy as np
 from bilby.core.likelihood import JointLikelihood
 
-from ..core.base import NMMALikelihood, NMMALikelihoodMixin
-from ..core.conversion import MultimessengerConversion
-from ..em.em_likelihood import EMTransientLikelihood, setup_em_kwargs
-from ..eos.eos_likelihood import (
-    EoSConverter,
-    EquationofStateLikelihood,
-    setup_eos_kwargs,
-)
+from nmma.core.base import NMMALikelihood, NMMALikelihoodMixin
+from nmma.core.conversion import MultimessengerConversion, radii_from_qur
+from nmma.em.em_likelihood import EMTransientLikelihood, setup_em_kwargs
+from nmma.eos.eos_likelihood import EquationofStateLikelihood, setup_eos_kwargs
+from nmma.eos.eos_processing import EoSConverter
+
 from ..gw.gw_likelihood import GravitationalWaveTransientLikelihood, setup_gw_kwargs
 from ..population.pop_likelihood import NeutronStarPopulation
 
@@ -65,6 +63,10 @@ class MultiMessengerLikelihood(NMMALikelihoodMixin, JointLikelihood):
                 self.conversion_instructions["em"] = lhood.parameter_conversion
             elif isinstance(lhood, GravitationalWaveTransientLikelihood):
                 self.conversion_instructions["gw"] = lhood.parameter_conversion
+                if hasattr(lhood, "sub_models"):
+                    self.conversion_instructions["hyper"] = (
+                        lhood.sub_model_selection_conversion
+                    )
             elif isinstance(lhood, EquationofStateLikelihood):
                 self.conversion_instructions["eos"] = lhood.parameter_conversion
 
@@ -251,10 +253,10 @@ class MultiMessengerLikelihood(NMMALikelihoodMixin, JointLikelihood):
                 conversion_instructions["eos"] = eos_kwargs["eos_converter"]
         elif "tabulated_eos" in analysis_modifiers:
             logger.info("Using tabulated EoS")
-            conversion_instructions["eos"] = EoSConverter(args, "tabulated")
+            conversion_instructions["eos"] = EoSConverter(args)
         elif "lambda_1" in priors and "lambda_2" in priors:
             logger.info("Using universal relations for tidal deformabilities")
-            conversion_instructions["eos"] = EoSConverter(args, "qur")
+            conversion_instructions["eos"] = radii_from_qur
 
         if "eos" in conversion_instructions and "gw" not in conversion_instructions:
             eos_converter = conversion_instructions["eos"]

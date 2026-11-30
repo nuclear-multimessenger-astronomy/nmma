@@ -1,6 +1,5 @@
 import json
 import logging
-import shutil
 from argparse import Namespace
 from pathlib import Path
 
@@ -17,7 +16,6 @@ from nmma.core import utils
 class TestSetupLogger:
     """Check log-level parsing and the connection to bilby"""
 
-    outdir = Path(__file__).with_name("setup_logger_outdir")
     label = "test_run"
 
     def setup_method(self):
@@ -39,7 +37,6 @@ class TestSetupLogger:
                 handler.close()
 
     def teardown_method(self):
-        shutil.rmtree(self.outdir, ignore_errors=True)
         for logger, handlers, level in self._saved_state:
             for handler in list(logger.handlers):
                 logger.removeHandler(handler)
@@ -136,8 +133,6 @@ class TestReadTriggerTime:
 class TestInjectionHandling:
     @classmethod
     def setup_class(cls):
-        cls.outdir = Path(__file__).with_name("utils_injection_outdir")
-        cls.outdir.mkdir(parents=True, exist_ok=True)
         cls.injection = pd.DataFrame({"a": [1.0, 2.0, 3.0], "b": [10.0, 20.0, 30.0]})
         cls.seed = 5
 
@@ -147,10 +142,6 @@ class TestInjectionHandling:
 
         cls.prior_path = cls.outdir / "test.prior"
         cls.prior_path.write_text("a = Uniform(minimum=0, maximum=1, name='a')\n")
-
-    @classmethod
-    def teardown_class(cls):
-        shutil.rmtree(cls.outdir, ignore_errors=True)
 
     def setup_method(self):
         self.args = Namespace(
@@ -178,6 +169,13 @@ class TestInjectionHandling:
             utils.read_injection_file(self.args), self.injection
         )
 
+    @pytest.mark.parametrize("suffix, separator", [(".dat", "\t"), (".csv", ",")])
+    def test_read_injection_file_from_table(self, suffix, separator):
+        table_path = self.injection_path.with_suffix(suffix)
+        self.injection.to_csv(table_path, sep=separator, index=False)
+        from_table = utils.read_injection_file(str(table_path))
+        pd.testing.assert_frame_equal(from_table, self.injection)
+
     def test_injection_from_file(self):
         self.args.injection_file = str(self.injection_path)
         assert utils.injection_from_file(self.args) == self.injection.iloc[0].to_dict()
@@ -201,7 +199,6 @@ class TestInjectionHandling:
 
 
 class TestPosteriorHandling:
-    outdir = Path(__file__).with_name("utils_posterior_outdir")
     posterior = pd.DataFrame(
         {
             "a": [1.0, 2.0, 3.0],
@@ -210,15 +207,6 @@ class TestPosteriorHandling:
             "log_prior": [0.1, 0.2, 0.05],
         }
     )
-    bestfit_path = outdir / "bestfit.json"
-
-    @classmethod
-    def setup_class(cls):
-        cls.outdir.mkdir(parents=True, exist_ok=True)
-
-    @classmethod
-    def teardown_class(cls):
-        shutil.rmtree(cls.outdir, ignore_errors=True)
 
     def test_get_posteriors_accepts_for_dfs_and_dicts(self):
         assert utils.get_posteriors(self.posterior) is self.posterior
@@ -269,15 +257,6 @@ class TestPosteriorHandling:
 
 
 class TestRestOfCoreUtils:
-    @classmethod
-    def setup_class(cls):
-        cls.outdir = Path(__file__).with_name("utils_outdir")
-        cls.outdir.mkdir(parents=True, exist_ok=True)
-
-    @classmethod
-    def teardown_class(cls):
-        shutil.rmtree(cls.outdir, ignore_errors=True)
-
     def test_input_obj_to_str_resolves_various_container_types(self):
         assert utils.input_obj_to_str(Namespace(a="hello"), "a") == "hello"
         assert utils.input_obj_to_str({"a": "hi"}, "a") == "hi"

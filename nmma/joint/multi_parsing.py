@@ -19,8 +19,7 @@ logger = bilby.core.utils.logger
 
 def _create_base_nmma_parser(parents=[]):
     """
-    Build the parser shared by :func:`create_nmma_generation_parser` and
-    :func:`create_nmma_analysis_parser`.
+    Build the parser for parallel multimessenger runs.
 
     All settings of the sampler itself are passed via ``--sampler-kwargs``
     (see :func:`nmma.core.parsing.base_analysis_parsing`).
@@ -36,13 +35,7 @@ def _create_base_nmma_parser(parents=[]):
         The newly created parser.
     """
     base_parser = argparse.ArgumentParser(
-        "base", parents=parents, conflict_handler="resolve", add_help=False
-    )
-
-    base_parser.add_argument(
-        "--version",
-        action="version",
-        version=f"%(prog)s={__version__}\nbilby={bilby.__version__}",
+        "base", parents=parents, conflict_handler="resolve"
     )
     base_parser = em_settings_parsing(base_parser)
     base_parser = base_analysis_parsing(base_parser)
@@ -51,9 +44,12 @@ def _create_base_nmma_parser(parents=[]):
     base_parser = joint_likelihood_parsing(base_parser)
     base_parser = tabulated_eos_parsing(base_parser)
     base_parser = eos_parsing(base_parser)
-    base_parser = add_misc_settings(base_parser)
-
-    base_parser = parallel_parsing(base_parser)
+    base_parser = run_parsing(base_parser)
+    base_parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s={__version__}\nbilby={bilby.__version__}",
+    )
 
     return base_parser
 
@@ -80,43 +76,6 @@ def em_settings_parsing(parser):
     return parser
 
 
-def parallel_parsing(parser):
-    sampler_group = parser.add_argument_group(title="Parallel analysis arguments")
-    sampler_group.add_argument(
-        "--sampler",
-        default="dynesty",
-        choices=["dynesty", "pocomc", "pymultinest"],
-        help="The parallelised sampler to use (default: dynesty)",
-    )
-    return parser
-
-
-def add_misc_settings(parser):
-    """
-    Add ``--clean`` and ``--plot`` in a "Misc. Settings" group.
-
-    Parameters
-    ----------
-    parser : argparse.ArgumentParser
-        Parser to add the arguments to.
-
-    Returns
-    -------
-    argparse.ArgumentParser
-        The same parser, with the arguments added.
-    """
-    misc_group = parser.add_argument_group(title="Misc. Settings")
-    misc_group.add_argument(
-        "-c", "--clean", action="store_true", help="Run clean: ignore any resume files"
-    )
-    misc_group.add_argument(
-        "--plot",
-        action="store_true",
-        help="Whether to generate the various data plots at the end of the run",
-    )
-    return parser
-
-
 def run_parsing(parser):
     """
     Add the main run arguments in their own group.
@@ -135,7 +94,15 @@ def run_parsing(parser):
         The same parser, with the arguments added.
     """
     run_group = parser.add_argument_group(title="Setting for the Main run")
-    run_group.add_argument("data_dump", nargs="?")  # nargs makes it optional
+    run_group.add_argument(
+        "--sampler",
+        default="dynesty",
+        choices=["dynesty", "pocomc", "pymultinest"],
+        help="The parallelised sampler to use (default: dynesty)",
+    )
+    # nargs makes it optional; without a value, SUPPRESS keeps it from
+    # overwriting a given --data-dump, as positionals are processed last
+    run_group.add_argument("data_dump", nargs="?", default=argparse.SUPPRESS)
     run_group.add_argument(
         "--data-dump",
         dest="data_dump",
@@ -236,14 +203,6 @@ def create_nmma_generation_parser():
     """
     bilby_pipe_parser = _create_reduced_bilby_pipe_parser()
     generation_parser = _create_base_nmma_parser(parents=[bilby_pipe_parser])
-    # generation_parser = argparse.ArgumentParser(
-    #     prog="nmma_generation",
-    #     usage=__doc__,
-    #     ignore_unknown_config_file_keys=False,
-    #     allow_abbrev=False,
-    #     parents=[parser, bilby_pipe_parser],
-    #     add_help=False,
-    # )
     return generation_parser
 
 
@@ -269,42 +228,3 @@ def parse_generation_args(cli_args=[""]):
     generation_parser, cli_args = check_for_config(cli_args, [generation_parser], False)
     args = generation_parser.parse_args(args=cli_args)
     return args, generation_parser
-
-
-def create_nmma_analysis_parser():
-    """
-    Build the parser for ``nmma_analysis``.
-
-    Parameters
-    ----------
-    sampler : str, default="dynesty"
-        Passed to :func:`_create_base_nmma_parser`.
-
-    Returns
-    -------
-    argparse.ArgumentParser
-        The base parser with :func:`run_parsing` applied.
-    """
-    parser = _create_base_nmma_parser()
-    parser = run_parsing(parser)
-    return parser
-
-
-def parse_analysis_args(parser, args=None):
-    """
-    Parse arguments for ``nmma_analysis``.
-
-    Parameters
-    ----------
-    parser : argparse.ArgumentParser
-        Parser to parse with.
-    args : list of str, default=None
-        Passed to ``parser.parse_args`` as ``args``.
-
-    Returns
-    -------
-    argparse.Namespace
-        The parsed arguments. The settings of the sampler itself
-        (``--sampler-kwargs``) are validated by the sampler.
-    """
-    return parser.parse_args(args=args)

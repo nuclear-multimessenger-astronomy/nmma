@@ -6,7 +6,7 @@ import torch
 from pocomc_bilby.plugin import PocoMC as BilbyPocoMC
 from pocomc_bilby.prior import PriorWrapper
 
-from .parallel_setup import NMMASampler, pooled_log_likelihood, time_storage
+from .parallel_sampler import NMMASampler, pooled_log_likelihood, time_storage
 from .utils import logger
 
 

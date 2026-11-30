@@ -1,13 +1,9 @@
 import inspect
-import os
 from ast import literal_eval
-from copy import deepcopy
-from itertools import product
 
 import h5py
 import numpy as np
 import pandas as pd
-from bilby import run_sampler
 from bilby.core.likelihood import Likelihood
 from bilby.core.prior import (
     ConditionalPriorDict,
@@ -18,16 +14,9 @@ from bilby.core.prior import (
     Prior,
     PriorDict,
 )
-from bilby.core.result import FileMovedError
 
 from .constants import set_cosmology
 from .conversion import CosmologyConverter
-from .parsing import (
-    NLIVE_KWARGS,
-    PARALLEL_SAMPLERS,
-    nmma_base_parsing,
-    single_messenger_analysis_parsing,
-)
 from .utils import input_obj_to_str, read_bestfit_from_posterior
 
 
@@ -511,207 +500,3 @@ def check_priors_and_likelihood_for_nmma(priors, likelihood):
     # add final conversions
     likelihood.setup_parameter_conversion()
     return priors, likelihood
-
-
-def bilby_sampling(likelihood, priors, args, injection_parameters=None, rank=0):
-    """Run bilby's run_sampler and post-process the result: convert the
-    posterior, save it, plot a corner plot, and (if requested) produce
-    best-fit diagnostics.
-
-    Parameters
-    ----------
-    likelihood: NMMALikelihood
-    priors: bilby.core.prior.PriorDict
-    args: argparse.Namespace | dict
-        If a dict, merged onto ``nmma_base_parsing``'s defaults first.
-        Must provide ``sampler``, ``nlive`` (or ``reactive_sampling=True``
-        with ``sampler="ultranest"``), ``outdir``, ``label``,
-        ``sampling_seed``, ``soft_init``, ``cpus``, ``skip_sampling``,
-        and, for post-processing, ``bestfit``/``plot``.
-    injection_parameters: dict, optional
-        True parameter values, restricted to varying columns before
-        being passed to ``plot_corner``.
-    rank: int, default 0
-        MPI rank; only rank 0 does any post-processing (others return
-        None immediately after sampling).
-
-    Returns
-    -------
-    bilby.core.result.Result or None
-        None on non-zero rank.
-    """
-    if isinstance(args, dict):
-        def_args = nmma_base_parsing(single_messenger_analysis_parsing)
-        def_args.__dict__.update(args)
-        args = def_args
-
-    # all settings of the sampler itself; bilby splits them up and fills in
-    # its defaults
-    # a copy, so that args stay as given; nlive in it takes priority over args
-    sampler_kwargs = dict(getattr(args, "sampler_kwargs", None) or {})
-    if not NLIVE_KWARGS & set(sampler_kwargs):
-        sampler_kwargs["nlive"] = args.nlive
-    print("Running with the following sampler_kwargs:")
-    print(sampler_kwargs)
-    check_point_delta_t = getattr(args, "check_point_delta_t", None)
-    if check_point_delta_t is None:
-        check_point_delta_t = 3600
-
-    if args.skip_sampling:
-        print("Sampling for 1 iteration and plotting checkpointed results.")
-        if args.sampler == "pymultinest":
-            sampler_kwargs["max_iter"] = 1
-        elif args.sampler == "ultranest":
-            sampler_kwargs["niter"] = 1
-        elif args.sampler == "dynesty":
-            sampler_kwargs["maxiter"] = 1
-
-    cpus = getattr(args, "cpus", None) or os.cpu_count()
-
-    result = run_sampler(
-        likelihood,
-        priors,
-        sampler=args.sampler,
-        outdir=args.outdir,
-        label=args.label,
-        seed=args.sampling_seed,
-        soft_init=args.soft_init,
-        queue_size=cpus,
-        check_point_delta_t=check_point_delta_t,
-        save=False,
-        **sampler_kwargs,
-    )
-
-    if rank != 0:
-        return
-
-    try:
-        result.posterior = likelihood.posterior_conversion(result.posterior)
-        result.save_to_file()
-        result.save_posterior_samples()
-    except FileMovedError:
-        # We assume the result was only moved here, no need to save
-        result.outdir = args.outdir
-        result.label = args.label
-        result.parameter_labels_with_unit = None
-        result_prior = result.priors.copy()
-        for k, v in result_prior.items():
-            if k in priors:
-                v.latex_label = priors[k].latex_label
-                result_prior[k] = v
-        result.priors = result_prior
-        # result.save_posterior_samples()
-
-    if injection_parameters:
-        var_columns = {
-            col for col in result.posterior if len(result.posterior[col].unique()) > 1
-        }
-        injection_parameters = {
-            k: v for k, v in injection_parameters.items() if k in var_columns
-        }
-    try:
-        result.plot_corner(injection_parameters, priors)
-    except RuntimeError:
-        result.parameter_labels_with_unit = None
-        for k, v in priors.copy().items():
-            v.latex_label = None
-            priors[k] = v
-        result.priors = priors
-        result.plot_corner(injection_parameters, priors)
-
-    if args.bestfit or args.plot:
-        result.posterior = likelihood.posterior_conversion(result.posterior)
-        likelihood.post_process_bestfit(args, result)
-    return result
-
-
-def multi_analysis_loop(args, analysis_setup):
-    """Run one or more analyses, expanding ``--multi``/``--matrix``
-    sweep specs into separate runs first.
-
-    Parameters
-    ----------
-    args: argparse.Namespace
-        May provide ``multi`` (sweep one parameter across a list of
-        values, or run several named variants each with their own
-        parameter changes) or ``matrix`` (cartesian product of
-        parameter lists, each combination its own run).
-    analysis_setup: callable
-        Builds one run's priors, likelihood, and injection parameters
-        from its (possibly modified) args.
-
-    Returns
-    -------
-    bilby.core.result.Result
-        From the last sub-run.
-    """
-    rank = 0
-    use_mpi = False
-    try:
-        from mpi4py import MPI
-
-        rank = MPI.COMM_WORLD.Get_rank()
-        use_mpi = MPI.COMM_WORLD.Get_size() > 1
-    except:  # noqa: E722
-        pass
-
-    if rank != 0 and not getattr(args, "verbose", False):
-        devnull = os.open(os.devnull, os.O_WRONLY)
-        os.dup2(devnull, 1)
-        os.dup2(devnull, 2)
-
-    if getattr(args, "multi", None):
-        sub_runs = []
-        if len(args.multi) == 1:
-            arg, vals = list(args.multi.items())[0]
-            for i, val in enumerate(vals):
-                run_args = deepcopy(args)
-                setattr(run_args, arg, val)
-                setattr(run_args, "label", f"{args.label}_{i}")
-                sub_runs.append(run_args)
-        else:
-            for run_name, changes in args.multi.items():
-                run_args = deepcopy(args)
-                setattr(run_args, "label", f"{args.label}_{run_name}")
-                for key, value in changes.items():
-                    if key not in args:
-                        raise KeyError(f"{key} not a known argument... please remove")
-                    setattr(run_args, key, value)
-                sub_runs.append(run_args)
-    elif getattr(args, "matrix", None):
-        sub_runs = []
-        keys, vals = args.matrix.items()
-        for arg_variation in product(*vals):
-            run_args = deepcopy(args)
-            run_name = args.label
-            for key, var in zip(keys, arg_variation):
-                rep = f"_{var}"
-                if len(rep) > 20:
-                    var_idx = args.matrix[key].index(var)
-                    rep = f"_{key}_{var_idx}"
-                run_name += rep
-            setattr(run_args, "label", run_name)
-            for key, val in zip(keys, arg_variation):
-                if key not in args:
-                    raise KeyError(f"{key} not a known argument... please remove")
-                setattr(run_args, key, val)
-            sub_runs.append(run_args)
-
-    else:
-        sub_runs = [args]
-    for run_args in sub_runs:
-        priors, likelihood, injection_parameters = analysis_setup(run_args)
-        priors, likelihood = check_priors_and_likelihood_for_nmma(priors, likelihood)
-        # dynesty and pocomc run in parallel under MPI or with several --cpus
-        # (None: all available), otherwise through bilby
-        parallel = use_mpi or getattr(run_args, "cpus", 1) != 1
-        if run_args.sampler in PARALLEL_SAMPLERS and parallel:
-            from .parallel_setup import pbilby_sampling
-
-            run_function = pbilby_sampling
-        else:
-            run_function = bilby_sampling
-        out = run_function(
-            likelihood, priors, run_args, injection_parameters, rank=rank
-        )
-    return out

@@ -1,6 +1,4 @@
 import inspect
-import logging
-import os
 import pickle
 import signal
 import sys
@@ -9,7 +7,7 @@ from datetime import timedelta
 from functools import wraps
 from io import BufferedWriter
 from pathlib import Path
-from time import sleep, time
+from time import time
 from typing import Any
 
 import dynesty
@@ -24,7 +22,6 @@ from dynesty.plotting import runplot, traceplot
 from matplotlib import pyplot as plt
 from numpy.random import PCG64, Generator, SeedSequence
 from pandas import DataFrame
-from schwimmbad import MPIPool, MultiPool, SerialPool
 
 from .conversion import label_mapping
 from .parsing import NLIVE_KWARGS, PARALLEL_SAMPLERS
@@ -34,10 +31,10 @@ from .utils import logger, read_bestfit_from_posterior, rejection_sample
 TERMINATION_SIGNALS = (signal.SIGTERM, signal.SIGINT, signal.SIGUSR1)
 
 
-def process_mpi_kwargs(args) -> tuple[dict, dict]:
+def sampler_settings_from_args(args) -> tuple[dict, dict]:
     """Collect the settings of the driver of a parallel run for
     ``args.sampler`` ("dynesty" or "pocomc", see
-    ``nmma.core.parallel_setup.pbilby_sampling``) from the CLI arguments.
+    ``nmma.core.runners.pbilby_sampling``) from the CLI arguments.
 
     Parameters
     ----------
@@ -955,224 +952,23 @@ class Dynesty(NMMASampler, BilbyDynesty):
         return dyn_result.samples, weights, dyn_result.logl
 
 
-class IdlingMPIPool(MPIPool):
-    """``schwimmbad.MPIPool`` whose idle workers sleep instead of
-    busy-polling.
-
-    A waiting worker spins on ``Iprobe`` for ``spin_time`` seconds, so the
-    back-to-back tasks of one ``map`` are picked up without delay, and then
-    only polls every ``sleep_time`` seconds. This frees the cores of idle
-    workers, e.g. for pocomc's flow training on the master.
-    """
-
-    spin_time = 0.01
-    sleep_time = 0.001
-
-    def wait(self, callback=None) -> None:
-        """Serve tasks from the master until it sends None (see
-        ``schwimmbad.MPIPool.wait``), idling via ``wait_for_task``."""
-        if self.is_master():
-            return
-
-        from mpi4py import MPI
-
-        status = MPI.Status()
-        while True:
-            self.wait_for_task(MPI.ANY_TAG)
-            task = self.comm.recv(source=self.master, tag=MPI.ANY_TAG, status=status)
-            if task is None:
-                break
-
-            func, arg = task
-            self.comm.ssend(func(arg), self.master, status.tag)
-
-        if callback is not None:
-            callback()
-
-    def wait_for_task(self, tag: int) -> None:
-        """Block until a message from the master is available."""
-        start = time()
-        while not self.comm.Iprobe(source=self.master, tag=tag):
-            if time() - start > self.spin_time:
-                sleep(self.sleep_time)
+# The pool interface of the samplers. The pool functions are dispatched by name
+# (pickled by reference) and evaluate the worker of the process they run in,
+# which only ``set_pool_worker`` sets: the driver itself on its own process, a
+# pool worker (see ``nmma.core.runners.build_pool_worker``) on every other.
+worker = None
 
 
-def run_sampler(pool, likelihood, prior, args, injection_parameters, meta_data):
+def set_pool_worker(sampler) -> None:
+    """Make ``sampler`` the worker that the pool functions evaluate in this
+    process."""
     global worker
-    run_control_kwargs, sampler_kwargs = process_mpi_kwargs(args)
-    if args.sampler == "dynesty":
-        sampler_class = Dynesty
-    elif args.sampler == "pocomc":
-        # imported here, so that only the master ever loads torch
-        from .pocomc import PocoMC as sampler_class
-
-    worker = sampler_class(
-        args,
-        prior,
-        likelihood,
-        injection_parameters,
-        sampler_kwargs=sampler_kwargs,
-        meta_data=meta_data,
-        **run_control_kwargs,
-    )
-    if worker.cached_result is not None:
-        logger.info(f"Using the cached result of {worker.label}.")
-        return worker.cached_result
-    worker.meta_data["pool"] = dict(kind=type(pool).__name__, size=pool.size)
-    worker.start_sampler(pool)
-    worker.run_sampler()
-    return worker.format_result()
+    worker = sampler
 
 
-def build_pool_worker(args, prior, likelihood, injection_parameters) -> bs.Sampler:
-    """The plain bilby Sampler on which a process of the pool (an MPI rank
-    other than 0, or a ``MultiPool`` process) evaluates the likelihood and prior,
-    with the driver's ``bilby_init_kwargs``.
-
-    The process ignores termination signals: the master handles them, and
-    needs the pool until it has checkpointed.
-    """
-    for signum in TERMINATION_SIGNALS:
-        signal.signal(signum, signal.SIG_IGN)
-    return bs.Sampler(
-        likelihood,
-        prior,
-        skip_import_verification=True,
-        **bilby_init_kwargs(args, likelihood, injection_parameters),
-    )
-
-
-def pbilby_sampling(
-    likelihood,
-    prior,
-    args,
-    injection_parameters,
-    meta_data={},
-    **kwargs,
-):
-    """Run dynesty or pocomc (``args.sampler``) in parallel, along one of
-    three paths that share ``run_sampler``: under MPI (``run_under_mpi``),
-    with ``args.cpus`` local processes (``run_with_processes``; None: all
-    CPUs), or, for a single CPU, serially (``run_serially``).
-
-    Parameters
-    ----------
-    likelihood, prior
-        As elsewhere in NMMA.
-    args: argparse.Namespace
-        CLI args; also updated in place from ``kwargs``.
-    injection_parameters: dict, optional
-    meta_data: dict, optional
-    **kwargs
-        Merged onto ``args`` (kwargs take priority), so CLI args can be
-        overridden at the call site.
-
-    Returns
-    -------
-    bilby.core.result.Result
-        The formatted result (on the master only).
-    """
-    # kwargs > args in priority, so that command line arguments can override the config
-    args.__dict__.update(kwargs)
-    run_args = (likelihood, prior, args, injection_parameters, meta_data)
-    try:
-        from mpi4py import MPI
-
-        if MPI.COMM_WORLD.Get_size() > 1:
-            return run_under_mpi(*run_args)
-    except ImportError:
-        pass
-    cpus = getattr(args, "cpus", None) or os.cpu_count()
-    if cpus > 1:
-        return run_with_processes(*run_args, cpus=cpus)
-    return run_serially(*run_args)
-
-
-def run_under_mpi(likelihood, prior, args, injection_parameters, meta_data):
-    """The MPI path. The ranks other than 0 build their pool worker.
-      Rank 0 runs the sampler.
-    A failure on rank 0, or its exit with a non-zero code after an
-    interruption, aborts all ranks, so that mpirun reports it.
-    """
-    from mpi4py import MPI
-
-    global worker
-    if MPI.COMM_WORLD.Get_rank() != 0:
-        # each rank evaluates the likelihood it built itself, so that the
-        # emulators keep their compiled state across evaluations
-        worker = build_pool_worker(args, prior, likelihood, injection_parameters)
-
-    pool_class = IdlingMPIPool if args.sampler == "pocomc" else MPIPool
-    try:
-        with pool_class() as pool:
-            return run_sampler(
-                pool, likelihood, prior, args, injection_parameters, meta_data
-            )
-    except SystemExit as exit_info:
-        # rank 0 exits with a code after an interruption, others with 0
-        if exit_info.code:
-            MPI.COMM_WORLD.Abort(exit_info.code)
-        raise
-    except Exception:
-        logger.exception("Sampling failed on the master.")
-        MPI.COMM_WORLD.Abort(1)
-
-
-def run_with_processes(
-    likelihood, prior, args, injection_parameters, meta_data, cpus: int
-):
-    """The path with ``cpus`` local processes: a ``MultiPool`` forks them
-    before the driver exists. Errors propagate; leaving the pool's context ends
-    its processes.
-
-    Raises
-    ------
-    RuntimeError
-        If JAX's backend is already initialised in this process, since the
-        forked processes would deadlock (run under mpirun instead).
-    """
-    if "jax" in sys.modules:
-        raise RuntimeError(
-            "JAX is already initialised in this process (e.g. by a fiesta "
-            "model), so forked pool processes would deadlock. Run under mpirun "
-            "instead of with --cpus > 1."
-        )
-    worker_args = (args, prior, likelihood, injection_parameters)
-
-    def init_pool_worker(*worker_args) -> None:
-        """Initializer of each process of a ``MultiPool``: silence its logging
-        and build its pool worker from ``worker_args`` (see
-        ``build_pool_worker``), as the MPI ranks other than 0 do in
-        ``run_under_mpi``."""
-        for name in ("nmma", "bilby"):
-            logging.getLogger(name).setLevel(logging.CRITICAL)
-        global worker
-        worker = build_pool_worker(*worker_args)
-
-    with MultiPool(
-        processes=cpus, initializer=init_pool_worker, initargs=worker_args
-    ) as pool:
-        return run_sampler(
-            pool, likelihood, prior, args, injection_parameters, meta_data
-        )
-
-
-def run_serially(likelihood, prior, args, injection_parameters, meta_data):
-    """The path without further processes: the driver evaluates everything
-    itself, in a ``SerialPool``."""
-    with SerialPool() as pool:
-        # SerialPool reports 0 workers, but dynesty's queue needs at least 1
-        pool.size = 1
-        return run_sampler(
-            pool, likelihood, prior, args, injection_parameters, meta_data
-        )
-
-
-# Pool functions. These are read in the global scope by each process of the pool
 def pooled_initial_point_from_prior(rstate):
-    """``Dynesty.initial_point_from_prior`` on the module-level ``worker``
-    (set by ``run_sampler``, ``run_under_mpi`` or ``init_pool_worker``), for
-    dispatch via the schwimmbad pool."""
+    """``Dynesty.initial_point_from_prior`` on the ``worker`` of this process,
+    for dispatch via the schwimmbad pool."""
     return Dynesty.initial_point_from_prior(worker, rstate)
 
 

@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 
-from ..core.base import multi_analysis_loop
+from ..core.runners import multi_analysis_loop
 from ..core.utils import injection_from_args, read_trigger_time, set_filename
 from . import io, model, systematics, utils
 from .em_likelihood import EMTransientLikelihood

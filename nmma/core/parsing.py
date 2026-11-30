@@ -27,8 +27,7 @@ def yaml_parse(s):
 
 def parsing_and_logging(parser_func, args=None):
     """Resolve ``args`` (parsing it via ``parser_func`` if not already a
-    Namespace), validate PyMultiNest's 64-character outdir limit,
-    optionally refresh the SVD models list, and set up the logger and
+    Namespace), optionally refresh the SVD models list, and set up the logger and
     output directory.
 
     Parameters
@@ -52,6 +51,7 @@ def parsing_and_logging(parser_func, args=None):
     if getattr(args, "refresh_models_list", False):
         refresh_models_list(args.svd_path)
     if getattr(args, "outdir", None) is not None:
+        Path(args.outdir).mkdir(parents=True, exist_ok=True)
         setup_logger(outdir=args.outdir, label=args.label)
         print("Setting up logger and storage directory")
         with open(Path(args.outdir) / f"args_{args.label}.yaml", "w") as f:
@@ -94,13 +94,34 @@ def nmma_base_parsing(parsing_func, cli_args=None, return_parser=False):
         "--multi",
         type=yaml_parse,
         help="YAML formatted dict specifying multiple runs with different parameter changes. \n"
-        "E.g.: '{run1: {param1: value1, param2: value2}, run2: {param1: value3}}' ",
+        "E.g.: '{run1: {param1: value1, param2: value2}, run2: {param1: value3}}' "
+        "or '{param1: [value1, value2]}' ",
     )
     parser.add_argument(
         "--matrix",
         type=yaml_parse,
         help="YAML formatted dict specifying multiple runs with cross-wise parameter changes. \n"
-        "E.g.: '{run1: {param1: value1, param2: value2}, run2: {param1: value3}}' ",
+        "E.g.: '{param1: [value1, value2], param2: [value3, value4]}' ",
+    )
+    parser.add_argument(
+        "--per-injection",
+        action="store_true",
+        help="Run every injection of --injection-file as a sub-run of its own "
+        "(crossed with --multi/--matrix); written sub-runs go to "
+        "<outdir>/<injection-num>.",
+    )
+    parser.add_argument(
+        "--bash-template",
+        help="Script template (e.g. for SLURM) to write each sub-run of --multi/"
+        "--matrix/--per-injection to its outdir as a config and a script instead "
+        "of running it; {{config}}, {{label}} and {{outdir}} in the template are "
+        "replaced. Requires a config file as first argument.",
+    )
+    parser.add_argument(
+        "--independent-runs",
+        action="store_true",
+        help="Under MPI, run the sub-runs of --multi/--matrix independently, one "
+        "process each, instead of one after another with all processes.",
     )
 
     if isinstance(parsing_func, (list, tuple)):
@@ -159,6 +180,8 @@ def check_for_config(cli_args, parents=[], drop_config=True):
                     parents=parents,
                     config_file_parser_class=pc,
                 )
+                # the config file itself, e.g. to write sub-runs based on it
+                parser.set_defaults(base_config=str(Path(first_arg).resolve()))
                 if drop_config:
                     cli_args.pop(0)  # remove config file from args
                 return parser, cli_args
@@ -291,6 +314,15 @@ def base_analysis_parsing(parser):
         action="store_true",
         help="Allow automatic cutting of data to workflow needs (default: False)",
     )
+    parser.add_argument(
+        "--plot", action="store_true", help="create characteristic plot"
+    )
+    parser.add_argument(
+        "--bestfit",
+        "--best-fit",
+        action="store_true",
+        help="Save the best fit parameters to JSON",
+    )
     return parser
 
 
@@ -317,9 +349,6 @@ def single_messenger_analysis_parsing(parser):
     )
     parser.add_argument("--label", default="nmma_transient", help="Label for the run")
     parser.add_argument(
-        "--plot", action="store_true", help="create characteristic plot"
-    )
-    parser.add_argument(
         "--plot-kwargs",
         type=yaml_parse,
         default={},
@@ -333,12 +362,6 @@ def single_messenger_analysis_parsing(parser):
         "--sampler",
         default="pocomc",
         help="Sampler to be used (default: pocomc)",
-    )
-    parser.add_argument(
-        "--bestfit",
-        "--best-fit",
-        action="store_true",
-        help="Save the best fit parameters to JSON",
     )
     parser.add_argument(
         "--result-format", default="json", help="Format to save the result"
@@ -467,110 +490,6 @@ def pipe_inj_parsing(parser):
             "with --gps-file"
         ),
     )
-    return parser
-
-
-def slurm_setup_parser(parser):
-    """Add CLI args for turning an NMMA injection file into a set of
-    per-injection SLURM job scripts: ``pipe_inj_parsing`` plus the
-    required injection/analysis files and jobs-per-batch count.
-
-    Parameters
-    ----------
-    parser: argparse.ArgumentParser
-
-    Returns
-    -------
-    argparse.ArgumentParser
-    """
-    parser.description = "Create files from nmma injection file"
-    parser = pipe_inj_parsing(parser)
-
-    parser.add_argument(
-        "--injection-file",
-        "--injection",
-        required=True,
-        help="The bilby injection json file to be used",
-    )
-    parser.add_argument(
-        "-o", "--outdir", default="outdir", help="Path to the output directory"
-    )
-    parser.add_argument(
-        "--analysis-file",
-        required=True,
-        help="The analysis bash script to be replicated",
-    )
-    parser.add_argument(
-        "--n-per-job",
-        "--lightcurves-per-job",
-        type=int,
-        default=100,
-        help="Number of services per job",
-    )
-    ### Dummy for intermediate setup until we decide on whether to abandon or extend these routines
-    parser.add_argument("--simple-setup", default=True, choices=[True])
-    return parser
-
-
-def slurm_analysis_parser(parser):
-    """Add CLI args describing the SLURM cluster/job to submit
-    light-curve analyses to (cores, partition, nodes, walltime, etc).
-
-    Parameters
-    ----------
-    parser: argparse.ArgumentParser
-
-    Returns
-    -------
-    argparse.ArgumentParser
-    """
-    slurm_args = parser.add_argument_group(
-        title="Slurm arguments",
-        description="Arguments for running the lightcurve analysis on a Slurm HPC cluster",
-    )
-    # Slurm-specific arguments
-    slurm_args.add_argument(
-        "--Ncore", default=8, type=int, help="number of cores for mpiexec"
-    )
-    slurm_args.add_argument(
-        "--base-dir", default=Path.cwd(), type=Path, help="base directory for the job"
-    )
-    slurm_args.add_argument("--job-name")
-    slurm_args.add_argument(
-        "--logs-dir-name", default="slurm_logs", help="directory name for slurm logs"
-    )
-    slurm_args.add_argument(
-        "--cluster-name", default="Expanse", help="Name of HPC cluster"
-    )
-    slurm_args.add_argument(
-        "--partition-type",
-        default="shared",
-        help="Partition name to request for computing",
-    )
-    slurm_args.add_argument(
-        "--nodes", type=int, default=1, help="Number of nodes to request for computing"
-    )
-    slurm_args.add_argument(
-        "--gpus", type=int, default=0, help="Number of GPUs to request"
-    )
-    slurm_args.add_argument(
-        "--memory-GB",
-        type=int,
-        default=64,
-        help="Memory allocation to request for computing",
-    )
-    slurm_args.add_argument("--time", default="24:00:00", help="Walltime for instance")
-    slurm_args.add_argument(
-        "--mail-type", default="NONE", help="slurm mail type (e.g. NONE, FAIL, ALL)"
-    )
-    slurm_args.add_argument("--mail-user", help="contact email address")
-    slurm_args.add_argument(
-        "--python-env-name",
-        default="nmma_env",
-        help="Name of python environment to activate",
-    )
-    slurm_args.add_argument("--script-name", default="slurm.sub")
-
     return parser
 
 
