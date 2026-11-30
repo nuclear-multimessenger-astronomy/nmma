@@ -3,14 +3,17 @@ import pytest
 import torch
 from test_tov_emulators import random_emulator_file
 
+from nmma.eos.eos_utils import TOVDataset
 from nmma.eos.tov_emulators import ACTIVATIONS, EmulatorFile, TOVEmulator
-from nmma.eos.tov_training import TOVNetwork, TrainingConfig
+from nmma.eos.tov_training import TOVEmulatorTrainer, TOVNetwork, TrainingConfig
 
 
 class TestTrainingConfig:
+    eos_parameters = ("a", "b")
+
     def setup_method(self) -> None:
         self.config = TrainingConfig(
-            epochs=15, mtov_range=(2.1, 2.9), eos_parameters=("a", "b")
+            epochs=15, mtov_range=(2.1, 2.9), eos_parameters=self.eos_parameters
         )
         self.stored_epochs = 7
         self.obsolete_entry = {"n_members": 3}
@@ -19,9 +22,43 @@ class TestTrainingConfig:
         assert TrainingConfig.from_dict(self.config.to_dict()) == self.config
 
     def test_unknown_keys_are_ignored_and_missing_keys_get_defaults(self) -> None:
-        stored = {"epochs": self.stored_epochs} | self.obsolete_entry
-        config = TrainingConfig.from_dict(stored)
-        assert config == TrainingConfig(epochs=self.stored_epochs)
+        stored = {"epochs": self.stored_epochs, "eos_parameters": self.eos_parameters}
+        config = TrainingConfig.from_dict(stored | self.obsolete_entry)
+        assert config == TrainingConfig(**stored)
+
+    def test_eos_parameters_from_comma_separated_string(self) -> None:
+        config = TrainingConfig(eos_parameters=", ".join(self.eos_parameters))
+        assert config.eos_parameters == self.eos_parameters
+
+    def test_eos_parameters_become_a_tuple(self) -> None:
+        config = TrainingConfig(eos_parameters=list(self.eos_parameters))
+        assert config.eos_parameters == self.eos_parameters
+
+    def test_missing_eos_parameters_are_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            TrainingConfig()
+
+    def test_duplicate_eos_parameters_are_rejected(self) -> None:
+        with pytest.raises(ValueError):
+            TrainingConfig(eos_parameters=self.eos_parameters + self.eos_parameters[:1])
+
+
+class TestTOVEmulatorTrainer:
+    eos_parameters = ("a", "b", "c")
+    n_samples = 4
+    curve_length = 6
+
+    def setup_method(self) -> None:
+        curves = np.ones((self.n_samples, self.curve_length))
+        params = np.zeros((self.n_samples, len(self.eos_parameters)))
+        self.dataset = TOVDataset(params, curves, curves, curves)
+
+    def test_eos_parameters_must_match_the_dataset(self) -> None:
+        config = TrainingConfig(
+            eos_parameters=self.eos_parameters[:-1], outdir=str(self.outdir)
+        )
+        with pytest.raises(ValueError):
+            TOVEmulatorTrainer(self.dataset, config, device="cpu")
 
 
 class TestTOVNetwork:

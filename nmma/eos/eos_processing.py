@@ -48,14 +48,32 @@ class EoSGenerator:
         **kwargs,
     ) -> None:
         self.set_emulator(emulator, **kwargs)
-        if eos_parameters is None:
+        self.set_eos_parameters(eos_parameters)
+        self.build_mass_grid(mass_grid)
+
+    def set_eos_parameters(self, eos_parameters: list[str] | None) -> None:
+        """The given parameter names, else those of the emulator metadata; they must
+        be unique and, where ``n_inputs`` is known, match the emulator inputs."""
+        if not eos_parameters:
             try:
                 eos_parameters = self.emulator.metadata["eos_parameters"]
-            except KeyError:
-                raise ValueError(f"{type(self).__name__} needs eos_parameters")
+            except (AttributeError, KeyError, ValueError):
+                raise ValueError(
+                    f"{type(self).__name__} needs eos_parameters, either as argument "
+                    "or from the emulator metadata"
+                )
         self.eos_parameters = list(eos_parameters)
 
-        self.build_mass_grid(mass_grid)
+        n_inputs = self.n_inputs()
+        if n_inputs is not None and n_inputs != len(self.eos_parameters):
+            raise ValueError(
+                f"{len(self.eos_parameters)} eos_parameters {self.eos_parameters} "
+                f"given, but the emulator expects {n_inputs} inputs"
+            )
+
+    def n_inputs(self) -> int | None:
+        """Number of emulator inputs, None if the emulator does not tell."""
+        return getattr(self.emulator, "n_inputs", None)
 
     def set_emulator(self, emulator: str | Path | TOVEmulator, **kwargs) -> None:
         """Load the emulator from its file, or use an already loaded one."""
@@ -181,6 +199,10 @@ class KerasEoSGenerator(EoSGenerator):
     def base_mass_grid(self):
         return 30
 
+    def n_inputs(self) -> int:
+        """Number of inputs of the Keras model."""
+        return self.emulator.inputs[0].shape[-1]
+
     def jax_predict(self, x: np.ndarray) -> np.ndarray:
         """``self.emulator.predict(x, verbose=0)``, for the jax Keras backend."""
         return self.emulator.predict(x, verbose=0)
@@ -229,6 +251,10 @@ class SklearnEoSGenerator(EoSGenerator):
 
     def base_mass_grid(self):
         return 30
+
+    def n_inputs(self) -> int | None:
+        """Number of features the feature scaler was fitted on."""
+        return getattr(self.feature_scaler, "n_features_in_", None)
 
     def predict(self, parameters):
         """Scale ``parameters`` (the assembled 2D parameter
@@ -389,20 +415,20 @@ class TabulatedEoSGenerator(EoSGenerator):
 
 def build_generator(args: Namespace) -> EoSGenerator:
     """The generator described by ``args``: tabulated EOSs for ``eos_file`` or
-    ``eos_data``, otherwise an emulator from ``emulator_path``, ``micro_eos_model``
-    and ``emulator_metadata`` (whose entries take precedence)."""
+    ``eos_data``, otherwise an emulator from ``emulator``, either the path to its
+    file or a dict of metadata including its ``emulator_path``."""
     if getattr(args, "eos_file", None) or getattr(args, "eos_data", None):
         return TabulatedEoSGenerator(args)
 
-    metadata = dict(args.emulator_metadata)
-    for key in ("emulator_path", "micro_eos_model"):
-        if key not in metadata:
-            metadata[key] = getattr(args, key)
+    emu = getattr(args, "emulator", None)
+    if not emu:
+        raise ValueError("Neither a tabulated EOS nor an --emulator was given")
+    metadata = {"emulator_path": emu} if isinstance(emu, (str, Path)) else dict(emu)
     emulator_path = metadata.pop("emulator_path", None)
-    eos_model_type = str(metadata.pop("micro_eos_model", "")).lower()
     if "n_mass_samples" in metadata:
         metadata.setdefault("mass_grid", metadata.pop("n_mass_samples"))
 
+    eos_model_type = str(metadata.pop("micro_eos_model", "")).lower()
     legacy_micro_parameters = {
         "nep-5": ["K_sat", "L_sym", "K_sym", "3n_sat", "5n_sat"],
         # 6 chiral-EFT low-energy constants
@@ -419,7 +445,7 @@ def build_generator(args: Namespace) -> EoSGenerator:
     if emulator_path is None:
         if "feature_scaler" in metadata:
             return SklearnEoSGenerator(None, **metadata)
-        raise ValueError("emulator_path must be provided in args or metadata")
+        raise ValueError("--emulator must provide the emulator_path")
 
     suffix = Path(emulator_path).suffix
     if suffix == ".npz":

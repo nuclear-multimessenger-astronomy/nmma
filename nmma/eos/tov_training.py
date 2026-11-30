@@ -28,7 +28,8 @@ class TrainingConfig:
     seed: int = 42
     label: str = "tov_emulator"
     outdir: str = "."
-    eos_parameters: tuple = ()  # parameter names in input order
+    # parameter names in input order, required
+    eos_parameters: tuple = ()
 
     # mass grid and data selection
     n_points: int = 50
@@ -63,6 +64,17 @@ class TrainingConfig:
     min_epochs: int = 0  # early stopping cannot trigger before this epoch
     min_delta: float = 0.0  # neglect smaller improvements on the validation loss
     extra: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        if isinstance(self.eos_parameters, str):
+            self.eos_parameters = [
+                name.strip() for name in self.eos_parameters.split(",")
+            ]
+        self.eos_parameters = tuple(self.eos_parameters)
+        if not self.eos_parameters:
+            raise ValueError("TrainingConfig needs eos_parameters in input order")
+        if len(set(self.eos_parameters)) != len(self.eos_parameters):
+            raise ValueError(f"Duplicate names in eos_parameters {self.eos_parameters}")
 
     @classmethod
     def from_dict(cls, values):
@@ -233,6 +245,12 @@ class TOVEmulatorTrainer(object):
         self.regularise_dataset(cfg)
 
     def prepare_dataset(self, cfg, dataset):
+        n_params = dataset.params.shape[1]
+        if len(cfg.eos_parameters) != n_params:
+            raise ValueError(
+                f"{len(cfg.eos_parameters)} eos_parameters {cfg.eos_parameters} "
+                f"given, but the dataset has {n_params} parameters"
+            )
         self.grid = MassGrid(cfg.n_points, cfg.m_min, cfg.grid_power)
         self.dataset = dataset
         self.indices, self.targets = dataset.prepare_targets(self.grid, cfg.mtov_range)
@@ -494,7 +512,7 @@ class TOVEmulatorTrainer(object):
         "Content of the emulator file of the current network (see tov_emulators)"
         metadata = {
             "mass_grid": self.grid.config(),
-            "eos_parameters": list(self.config.eos_parameters) or None,
+            "eos_parameters": self.config.eos_parameters,
             "feature_bounds": self.encoder.bounds,
             "label": self.label,
             "config": self.config.to_dict(),
@@ -529,9 +547,7 @@ class TOVEmulatorTrainer(object):
 
     def generator(self, dtype=np.float64):
         "EoSGenerator around the current network, as used in production"
-        names = list(self.config.eos_parameters)
-        eos_parameters = names or [f"p{j}" for j in range(self.dataset.params.shape[1])]
-        return EoSGenerator(self.emulator(dtype), eos_parameters)
+        return EoSGenerator(self.emulator(dtype), self.config.eos_parameters)
 
     def evaluate(
         self,

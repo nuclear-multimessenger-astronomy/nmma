@@ -204,6 +204,12 @@ class TestKerasEoSGenerator(EoSGeneratorTestContainer):
         )
         assert generator.n_mass_samples == self.default_n_mass_samples
 
+    def test_eos_parameters_must_match_the_model_inputs(self) -> None:
+        with pytest.raises(ValueError):
+            ep.KerasEoSGenerator(
+                self.model_path, eos_parameters=self.eos_parameters[:1]
+            )
+
     def test_log10_lambdas_become_ln_lambdas(self) -> None:
         radii, ln_lams, m_tov = self.generator(self.inputs(self.eos_indices))
         assert radii == pytest.approx(self.radius)
@@ -470,8 +476,11 @@ class TestEoSConverter(EoSConverterTestContainer):
     eos_parameters = ["K_sat", "L_sym", "K_sym", "3n_sat", "5n_sat"]
     n_mass_samples = 30
     seed = 42
-    model_name = "LEC-7"  # must be case-insensitive
-    model_parameters = ["d11", "d22", "d3", "d4", "d6", "d7"]
+    # the NEP-5 names in another order, so that overriding them is visible
+    stored_parameters = ["L_sym", "K_sat", "K_sym", "3n_sat", "5n_sat"]
+    model_name = "NEP-5"  # must be case-insensitive
+    model_parameters = ["K_sat", "L_sym", "K_sym", "3n_sat", "5n_sat"]
+    mismatched_model_name = "LEC-7"  # 6 parameters for an emulator with 5 inputs
     emulator_layout = {"units": 8, "n_points": 6, "n_components": 2}
     metadata_n_mass_samples = 6
 
@@ -483,7 +492,9 @@ class TestEoSConverter(EoSConverterTestContainer):
             TableEmulator(cls.grid), eos_parameters=cls.eos_parameters
         )
         emulator_file = random_emulator_file(
-            np.random.default_rng(cls.seed), cls.eos_parameters, **cls.emulator_layout
+            np.random.default_rng(cls.seed),
+            cls.stored_parameters,
+            **cls.emulator_layout,
         )
         cls.emulator_path = emulator_file.write(cls.outdir / "emulator")
 
@@ -502,38 +513,58 @@ class TestEoSConverter(EoSConverterTestContainer):
     def expected_curves(self, eos_idx):
         return resampled_curves(self.grid, self.tables[eos_idx])
 
-    def emulator_args(self, **kwargs) -> Namespace:
+    def emulator_args(self, emulator) -> Namespace:
         "Emulator arguments as the CLI parser provides them, see eos_parsing"
-        args = dict(emulator_path=None, emulator_metadata={}, micro_eos_model=None)
-        return Namespace(**(args | kwargs))
+        return Namespace(emulator=emulator)
 
     def test_generator_from_emulator_file(self) -> None:
-        args = self.emulator_args(emulator_path=self.emulator_path)
-        converter = ep.EoSConverter(args)
-        assert type(converter.generator) is ep.EoSGenerator
+        for emulator in (self.emulator_path, str(self.emulator_path)):
+            converter = ep.EoSConverter(self.emulator_args(emulator))
+            assert type(converter.generator) is ep.EoSGenerator
+            assert converter.generator.eos_parameters == self.stored_parameters
+
+    def test_eos_parameters_from_metadata_dict(self) -> None:
+        metadata = {
+            "emulator_path": self.emulator_path,
+            "eos_parameters": self.eos_parameters,
+        }
+        converter = ep.EoSConverter(self.emulator_args(metadata))
         assert converter.generator.eos_parameters == self.eos_parameters
 
     def test_micro_eos_model_sets_eos_parameters(self) -> None:
-        args = self.emulator_args(
-            emulator_path=self.emulator_path, micro_eos_model=self.model_name
-        )
-        assert ep.EoSConverter(args).generator.eos_parameters == self.model_parameters
+        metadata = {
+            "emulator_path": self.emulator_path,
+            "micro_eos_model": self.model_name,
+        }
+        converter = ep.EoSConverter(self.emulator_args(metadata))
+        assert converter.generator.eos_parameters == self.model_parameters
+
+    def test_eos_parameters_must_match_the_emulator_inputs(self) -> None:
+        metadata = {
+            "emulator_path": self.emulator_path,
+            "micro_eos_model": self.mismatched_model_name,
+        }
+        with pytest.raises(ValueError):
+            ep.EoSConverter(self.emulator_args(metadata))
 
     def test_n_mass_samples_sets_the_mass_grid(self) -> None:
-        metadata = {"n_mass_samples": self.metadata_n_mass_samples}
-        args = self.emulator_args(
-            emulator_path=self.emulator_path, emulator_metadata=metadata
-        )
+        metadata = {
+            "emulator_path": self.emulator_path,
+            "n_mass_samples": self.metadata_n_mass_samples,
+        }
+        stored_metadata = dict(metadata)
+        converter = ep.EoSConverter(self.emulator_args(metadata))
         expected = MassGrid.from_n_mass_samples(self.metadata_n_mass_samples)
-        assert ep.EoSConverter(args).mass_grid.config() == expected.config()
-        assert metadata == {"n_mass_samples": self.metadata_n_mass_samples}
+        assert converter.mass_grid.config() == expected.config()
+        assert metadata == stored_metadata
 
     def test_unsupported_emulator_files_are_rejected(self) -> None:
-        args = self.emulator_args(emulator_path=self.outdir / "emulator.pkl")
         with pytest.raises(ValueError):
-            ep.EoSConverter(args)
+            ep.EoSConverter(self.emulator_args(self.outdir / "emulator.pkl"))
         with pytest.raises(ValueError):
-            ep.EoSConverter(self.emulator_args(emulator_path=None))
+            ep.EoSConverter(self.emulator_args(None))
+        with pytest.raises(ValueError):
+            ep.EoSConverter(self.emulator_args({"eos_parameters": self.eos_parameters}))
 
     def test_tabulated_generator_from_arguments(self) -> None:
         converter = ep.EoSConverter(
