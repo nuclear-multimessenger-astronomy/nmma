@@ -293,10 +293,11 @@ class NMMASampler(bs.Sampler):
         """bilby's check of ``self.kwargs``, but raising a ValueError for
         unknown keys, which bilby would only drop with a warning."""
         unknown = set(self.kwargs) - set(self.default_kwargs)
-        if unknown:
+        if unknown and not self.kwargs.get("permit_unknown", False):
             raise ValueError(
                 f"Unknown settings {sorted(unknown)} in --sampler-kwargs for "
-                f"{self.sampler_name}."
+                f"{self.sampler_name}. \n"
+                "Remove or set --permit-unknown. "
             )
         super()._verify_kwargs_against_default_kwargs()
 
@@ -384,8 +385,7 @@ class NMMASampler(bs.Sampler):
 
     def stdout_sampling_log(self, step_info: str) -> None:
         """Overwrite the current terminal line with ``step_info``."""
-        sys.stdout.write(f"\033[K {step_info}\r")
-        sys.stdout.flush()
+        print(f"\033[K {step_info}\r", flush=True)
 
     def checkpoint_or_stop(self, it: int) -> bool:
         """Apply the run control at an iteration boundary.

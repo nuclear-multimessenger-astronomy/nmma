@@ -3,6 +3,7 @@ import os
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["TF_CPP_MIN_LOG_LEVEL"] = "2"
 
+import argparse
 import pickle
 from pathlib import Path
 
@@ -100,7 +101,6 @@ def analysis_runner(
         meta_data["ifo_list"] = [ifo.__repr__() for ifo in ifo_list]
 
     if args.sampler in PARALLEL_SAMPLERS:
-        logger.info(f"Using {args.sampler} sampler")
         return pbilby_sampling(
             likelihood,
             priors,
@@ -122,6 +122,9 @@ def nmma_analysis():
     """
     # Parse command line arguments
     analysis_parser = _create_base_nmma_parser()
+    # forward only CLI-edited options, other defaults are in data_dump
+    for action in analysis_parser._actions:
+        action.default = argparse.SUPPRESS
     input_args = analysis_parser.parse_args(args=None)
 
     # Run the analysis

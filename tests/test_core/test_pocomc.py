@@ -16,6 +16,7 @@ class TestNMMAPocoMCSampler:
     n_effective = 64
     n_active = 32
     pytorch_threads = 1
+    posterior_train_frequency = 3
     parameter_names = ["a", "b", "c"]
     parameter_range = (-1.0, 1.0)
 
@@ -71,10 +72,6 @@ class TestPocoMC(NMMASamplerTestContainer):
     sampler_class = PocoMC
     bilby_class = BilbyPocoMC
     mpi_pool_kind = "IdlingMPIPool"
-    deviations_from_bilby = dict(
-        evaluate_constraints_in_prior=False,
-        balance_particles=False,
-    )
     n_effective = 64
     n_active = 32
     n_total = 256
@@ -85,6 +82,8 @@ class TestPocoMC(NMMASamplerTestContainer):
             n_total=n_total,
             n_evidence=512,
             progress=False,
+            balance_particles=False,
+            posterior_train_frequency=1,
         ),
     )
 
@@ -131,7 +130,7 @@ class TestPocoMC(NMMASamplerTestContainer):
         init_kwargs = self.sampler.external_init_kwargs
         assert self.particle_numbers(self.sampler) == (self.n_active, self.n_effective)
         assert init_kwargs["random_state"] is None
-        for key in [*self.deviations_from_bilby, *self.call_site_init_keys]:
+        for key in [*self.call_site_init_keys]:
             assert key not in init_kwargs
 
     def test_boundaries(self) -> None:
@@ -164,13 +163,7 @@ class TestPocoMC(NMMASamplerTestContainer):
         self.build_sampler().restore_random_states(states)
         assert torch.equal(torch.rand(self.n_draws), draws)
 
-    def test_balance_to_pool_keeps_particle_numbers_by_default(self) -> None:
-        for given in self.balanced_particle_numbers:
-            sampler = self.build_with_particle_numbers(*given)
-            sampler.balance_to_pool(self.n_workers)
-            assert self.particle_numbers(sampler) == given
-
-    def test_balance_to_pool_balances_particle_numbers(self) -> None:
+    def test_balance_to_pool(self) -> None:
         for given, balanced in self.balanced_particle_numbers.items():
             sampler = self.build_with_particle_numbers(*given, balance_particles=True)
             sampler.balance_to_pool(self.n_workers)

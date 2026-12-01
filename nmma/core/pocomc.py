@@ -11,8 +11,8 @@ from .utils import logger
 
 
 class NMMAPocoMCSampler(pocomc.Sampler):
-    """``pocomc.Sampler`` that calls ``iteration_hook`` at every iteration
-    boundary (the only point at which its state is consistent).
+    """Wrapper of ``pocomc.Sampler``: Allows NMMA-style checkpointing and
+    faster training at later stages.
 
     Parameters
     ----------
@@ -21,6 +21,10 @@ class NMMAPocoMCSampler(pocomc.Sampler):
         reference (a module-level function) when using a pool.
     iteration_hook: callable
         Called without arguments before every iteration after warm-up.
+    posterior_train_frequency: int, default 1
+        At beta=1, retrain the flow only every ``posterior_train_frequency``
+        iterations (pocomc default: every iteration). This dominates
+        the final iterations at beta=1.
     """
 
     def __init__(
@@ -28,6 +32,7 @@ class NMMAPocoMCSampler(pocomc.Sampler):
         prior,
         likelihood,
         iteration_hook,
+        posterior_train_frequency: int = 1,
         **kwargs,
     ):
         super().__init__(prior, likelihood, **kwargs)
@@ -35,6 +40,19 @@ class NMMAPocoMCSampler(pocomc.Sampler):
         # every worker import pocomc, and with it torch
         self.log_likelihood = likelihood
         self.iteration_hook = iteration_hook
+        self.posterior_train_frequency = posterior_train_frequency
+
+    def _train(self, current_particles: dict) -> dict:
+        """pocomc's training, skipped at beta=1 except for every
+        ``posterior_train_frequency``-th iteration."""
+        skip_training = (
+            current_particles["beta"] == 1.0
+            and not self.flow_untrained
+            and self.t % self.posterior_train_frequency != 0
+        )
+        if skip_training:
+            return current_particles
+        return super()._train(current_particles)
 
     def _not_termination(self, current_particles: dict) -> bool:
         """pocomc's termination check, calling ``iteration_hook`` before
@@ -61,7 +79,8 @@ class PocoMC(NMMASampler, BilbyPocoMC):
     }
     nmma_default_kwargs = dict(
         evaluate_constraints_in_prior=False,
-        balance_particles=False,
+        balance_particles=True,
+        posterior_train_frequency=3,
     )
     run_control_defaults = NMMASampler.run_control_defaults | dict(n_check_point=3)
     # settings among pocomc_bilby's init_kwargs that only the wrapper knows
@@ -153,6 +172,7 @@ class PocoMC(NMMASampler, BilbyPocoMC):
             ),
             likelihood=pooled_log_likelihood,
             iteration_hook=self.handle_iteration,
+            posterior_train_frequency=self.kwargs["posterior_train_frequency"],
             pool=pool,
             n_dim=self.ndim,
             periodic=self._get_pocomc_boundaries("periodic"),
@@ -232,6 +252,7 @@ class PocoMC(NMMASampler, BilbyPocoMC):
                 "bounds",
                 "log_likelihood",
                 "iteration_hook",
+                "posterior_train_frequency",
             }
         }
         checkpoint = dict(

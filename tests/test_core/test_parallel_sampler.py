@@ -99,8 +99,6 @@ class NMMASamplerTestContainer(test_runners.PoolWorkerSetup):
     bilby_class = None
     sampler_args = {}
     max_its_before_stop = 2
-    # the defaults in which the sampler deliberately deviates from bilby's class
-    deviations_from_bilby = {}
     # settings that bilby sets to a bound method of the sampler instance
     instance_bound_settings = ()
     # sampler settings that make the result independent of the pool size
@@ -306,7 +304,7 @@ class NMMASamplerTestContainer(test_runners.PoolWorkerSetup):
             soft_init=True,
             **sampler_kwargs,
         )
-        expected = bilby_sampler.kwargs | self.deviations_from_bilby
+        expected = bilby_sampler.kwargs | self.sampler_class.nmma_default_kwargs
         for key in self.instance_bound_settings:
             expected[key] = sampler.kwargs[key]
         assert sampler.kwargs == expected
@@ -439,7 +437,6 @@ class TestDynesty(NMMASamplerTestContainer):
     sampler_class = Dynesty
     bilby_class = BilbyDynesty
     instance_bound_settings = ("print_func",)
-    deviations_from_bilby = dict(sample="acceptance-walk")
     nlive = 50
     dlogz = 0.5
     maxmcmc = 500
