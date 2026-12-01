@@ -91,7 +91,7 @@ def read_lc_from_csv(filename, args, format):
         # For model lightcurves, the format is a simple text file with columns:
         # time, filter1, filter2, ..., filterN. filter1_error, ..., filterN_error are optional
         try:
-            data = pd.read_csv(filename, delim_whitespace=True)
+            data = pd.read_csv(filename, sep=r"\s+")
         except Exception:
             data = pd.read_json(filename, orient="columns")
 

@@ -972,7 +972,7 @@ def read_LANL_spectra(
             names=col_names,
             usecols=col_idx,
             nrows=nrows,
-            delim_whitespace=True,
+            sep=r"\s+",
             dtype="float",
         )
         # Store each angular bin separately
