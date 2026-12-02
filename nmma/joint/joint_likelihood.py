@@ -71,7 +71,7 @@ class MultiMessengerLikelihood(NMMALikelihoodMixin, JointLikelihood):
                 self.conversion_instructions["eos"] = lhood.parameter_conversion
 
         self.multi_conversion = MultimessengerConversion.from_dict(
-            self.conversion_instructions
+            self.conversion_instructions, priors=self.priors
         )
 
     def sanity_checks(self):

@@ -151,6 +151,17 @@ class TestCosmologyConverter:
         assert z_grid[0] == pytest.approx(self.true_redshift(dmin))
         assert z_grid[-1] == pytest.approx(self.true_redshift(dmax))
 
+    def test_cosmo_grid_interpolation_accuracy(self):
+        # the grid replaces the exact inversion in sampling, also for wide priors
+        wide_dlum_bounds = (1.0, 5000.0)  # Mpc
+        max_relative_error = 1e-4
+        dist_grid, z_grid = self.converter.get_cosmo_grids(*wide_dlum_bounds)
+        distances = np.geomspace(*wide_dlum_bounds, 50)
+        interpolated = np.interp(distances, dist_grid, z_grid)
+        assert interpolated == pytest.approx(
+            self.true_redshift(distances), rel=max_relative_error
+        )
+
     def test_sampled_cosmology_scalar(self):
         ref_cosmo = default_cosmology.clone(H0=self.standard_H0, Om0=self.standard_Om0)
         test_parameters = {
