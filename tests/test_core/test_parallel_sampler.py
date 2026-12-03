@@ -104,7 +104,9 @@ class NMMASamplerTestContainer(test_runners.PoolWorkerSetup):
     # sampler settings that make the result independent of the pool size
     pool_independent_settings = {}
     # the pool of the sampler under mpirun
-    mpi_pool_kind = "MPIPool"
+    mpi_pool_kind = "ReusableMPIPool"
+    # labels of the runs one after the other under the same mpirun
+    consecutive_labels = ["consecutive_first", "consecutive_second"]
 
     @classmethod
     def setup_class(cls):
@@ -138,6 +140,8 @@ class NMMASamplerTestContainer(test_runners.PoolWorkerSetup):
         self.runs = dict(
             mpi=dict(run=self.run_under_mpi),
             mpi_rerun=dict(run=self.run_under_mpi, starts_from="mpi", label="mpi"),
+            # one after the other under the same mpirun, as sub-runs are
+            consecutive=dict(run=self.run_under_mpi, labels=self.consecutive_labels),
             stopped=dict(run=self.run_under_mpi, max_its=self.max_its_before_stop),
             # resumed with more processes than the stopped run had workers
             resumed=dict(
@@ -191,9 +195,14 @@ class NMMASamplerTestContainer(test_runners.PoolWorkerSetup):
         return self.completed_runs[name]
 
     def run_under_mpi(
-        self, prior: PriorDict | None = None, **arg_overrides
+        self,
+        prior: PriorDict | None = None,
+        labels: list[str] | None = None,
+        **arg_overrides,
     ) -> subprocess.CompletedProcess:
-        config = self.run_config(prior, arg_overrides)
+        """Run ``pbilby_sampling`` under mpirun, once for each of ``labels``
+        (default: the label of the run), one after the other."""
+        config = self.run_config(prior, arg_overrides, labels)
         return subprocess.run(
             ["mpirun", "-n", str(N_MPI_RANKS), sys.executable, RUNNER_SCRIPT, config],
             capture_output=True,
@@ -216,13 +225,20 @@ class NMMASamplerTestContainer(test_runners.PoolWorkerSetup):
         """As ``run_with_processes``, but with a single CPU."""
         return self.run_with_processes(cpus=1, **arg_overrides)
 
-    def run_config(self, prior: PriorDict | None, arg_overrides: dict) -> str:
+    def run_config(
+        self,
+        prior: PriorDict | None,
+        arg_overrides: dict,
+        labels: list[str] | None = None,
+    ) -> str:
         prior = prior or self.prior
         label = "run"
         prior.to_json(outdir=self.outdir, label=label)
+        args = vars(self.args) | arg_overrides
         return json.dumps(
             dict(
-                args=vars(self.args) | arg_overrides,
+                args=args,
+                labels=labels or [args["label"]],
                 prior_file=str(self.outdir / f"{label}_prior.json"),
                 likelihood_kwargs=self.likelihood_kwargs,
             )
@@ -419,6 +435,15 @@ class NMMASamplerTestContainer(test_runners.PoolWorkerSetup):
         assert not self.result_file("stopped").is_file()
         assert stopped.resume_file.is_file()
         assert stopped.samples_file.is_file()
+
+    @needs_mpirun
+    def test_consecutive_runs_under_one_mpirun_match_single_run(self) -> None:
+        # the workers must serve the pool of every run, not only of the first
+        for name in ["mpi", "consecutive"]:
+            assert_succeeded(self.completed_run(name))
+        self.assert_same_results("mpi", *self.consecutive_labels)
+        for label in self.consecutive_labels:
+            assert self.read_result(label).meta_data["pool"] == self.mpi_pool
 
     @needs_mpirun
     def test_rerun_of_completed_run_uses_cached_result(self) -> None:

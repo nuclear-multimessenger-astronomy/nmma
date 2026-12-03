@@ -441,11 +441,13 @@ class TestMultiAnalysisLoop:
 
 if __name__ == "__main__":
     # executed by every rank of NMMASamplerTestContainer.run_under_mpi, or by the
-    # master of NMMASamplerTestContainer.run_with_processes (test_parallel_sampler)
+    # master of NMMASamplerTestContainer.run_with_processes (test_parallel_sampler),
+    # once per label of the config, one after the other as sub-runs are
     config = json.loads(sys.argv[1])
-    pbilby_sampling(
-        BoundedGaussianLikelihood(**config["likelihood_kwargs"]),
-        PriorDict.from_json(config["prior_file"]),
-        Namespace(**config["args"]),
-        None,
-    )
+    for label in config["labels"]:
+        pbilby_sampling(
+            BoundedGaussianLikelihood(**config["likelihood_kwargs"]),
+            PriorDict.from_json(config["prior_file"]),
+            Namespace(**config["args"] | dict(label=label)),
+            None,
+        )

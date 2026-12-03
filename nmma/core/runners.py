@@ -443,8 +443,21 @@ def pbilby_sampling(
     return run_serially(*run_args)
 
 
-class IdlingMPIPool(MPIPool):
-    """``schwimmbad.MPIPool`` whose idle workers sleep instead of
+class ReusableMPIPool(MPIPool):
+    """``schwimmbad.MPIPool`` that tells its workers to quit only once, so
+    that several pools can follow each other in one process (e.g. for
+    sub-runs): schwimmbad closes every pool again at exit, which would message
+    the workers once more while they finalise MPI."""
+
+    def close(self) -> None:
+        """Tell all the workers to quit, and forget them, so that the close
+        at exit messages no one."""
+        super().close()
+        self.workers = set()
+
+
+class IdlingMPIPool(ReusableMPIPool):
+    """``ReusableMPIPool`` whose idle workers sleep instead of
     busy-polling.
 
     A waiting worker spins on ``Iprobe`` for ``spin_time`` seconds, so the
@@ -564,19 +577,23 @@ def run_under_mpi(likelihood, prior, args, injection_parameters, meta_data):
     """
     from mpi4py import MPI
 
-    if MPI.COMM_WORLD.Get_rank() != 0:
+    is_worker = MPI.COMM_WORLD.Get_rank() != 0
+    if is_worker:
         # each rank evaluates the likelihood it built itself, so that the
         # emulators keep their compiled state across evaluations
         init_pool_worker(args, prior, likelihood, injection_parameters)
 
-    pool_class = IdlingMPIPool if args.sampler == "pocomc" else MPIPool
+    pool_class = IdlingMPIPool if args.sampler == "pocomc" else ReusableMPIPool
     try:
         with pool_class() as pool:
             return run_pooled_sampler(
                 pool, likelihood, prior, args, injection_parameters, meta_data
             )
     except SystemExit as exit_info:
-        # rank 0 exits with a code after an interruption, others with 0
+        # schwimmbad's pool exits the other ranks with 0 once rank 0 closes it,
+        # and rank 0 exits with a code after an interruption
+        if is_worker and not exit_info.code:
+            return None
         if exit_info.code:
             MPI.COMM_WORLD.Abort(exit_info.code)
         raise
