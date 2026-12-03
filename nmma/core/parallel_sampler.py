@@ -1,4 +1,5 @@
 import inspect
+import json
 import pickle
 import signal
 import sys
@@ -17,7 +18,7 @@ from bilby.core.sampler.dynesty import (
     Dynesty as BilbyDynesty,
     dynesty_stats_plot as stats_plot,
 )
-from bilby.core.utils import random as bilby_random
+from bilby.core.utils import BilbyJsonEncoder, random as bilby_random
 from dynesty.plotting import runplot, traceplot
 from matplotlib import pyplot as plt
 from numpy.random import PCG64, Generator, SeedSequence
@@ -612,11 +613,57 @@ class NMMASampler(bs.Sampler):
             f"Saving result to {self.outdir}/{self.label}_result.{result_format}"
         )
         result.save_to_file(extension=result_format)
+        self.write_summary(result)
 
         if self.plot:
             self.plot_result(result)
         logger.info("Finished formatting result.")
         return result
+
+    def write_summary(self, result) -> None:
+        summary_file = Path(self.outdir) / f"{self.label}_summary.json"
+        logger.info(f"Saving run summary to {summary_file}")
+        with open(summary_file, "w") as file:
+            json.dump(self.summary(result), file, indent=2, cls=BilbyJsonEncoder)
+        return summary_file
+
+    def summary(self, result) -> dict:
+        """The main characteristics of the finished run in ``result``: its
+        timing, evidence, best-fit parameters, posterior quantiles and
+        settings, without any samples."""
+        quantile_levels = [0.05, 0.5, 0.95]
+        quantiles = result.posterior[self._search_parameter_keys].quantile(
+            quantile_levels
+        )
+        return dict(
+            label=self.label,
+            sampler=self.sampler_name,
+            sampling_time_s=self.sampling_time,
+            sampling_time=str(result.sampling_time),
+            log_evidence=result.log_evidence,
+            log_evidence_err=result.log_evidence_err,
+            log_bayes_factor=result.log_bayes_factor,
+            log_noise_evidence=result.log_noise_evidence,
+            num_likelihood_evaluations=result.num_likelihood_evaluations,
+            n_weighted_samples=len(result.nested_samples),
+            n_posterior_samples=len(result.posterior),
+            bestfit={
+                mode: read_bestfit_from_posterior(result.posterior, mode)
+                for mode in ["max_likelihood", "max_posterior"]
+            },
+            posterior_quantiles={
+                key: dict(zip(map(str, quantile_levels), quantiles[key]))
+                for key in self._search_parameter_keys
+            },
+            injection_parameters=self.injection_parameters,
+            sampling_seed=self.sampling_seed,
+            bilby_defaults=self.bilby_defaults,
+            sampler_kwargs=self.args.sampler_kwargs,
+            external_init_kwargs=self.external_init_kwargs,
+            external_run_kwargs=self.external_run_kwargs,
+            run_control_kwargs=self.run_control_kwargs,
+            pool=self.meta_data.get("pool"),
+        )
 
     def plot_result(self, result) -> None:
         """Corner plot of the posterior and the likelihood's final

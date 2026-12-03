@@ -247,7 +247,6 @@ def read_bestfit_from_posterior(args, mode="max_likelihood", return_posterior=Fa
         )
     bestfit_params = bestfit.to_dict()
     bestfit_idx = bestfit.name
-    print(f"Best fit parameters: {str(bestfit_params)}\nBest fit index: {bestfit_idx}")
     bestfit_params["best_fit_index"] = int(bestfit_idx)
 
     return (bestfit_params, posterior_samples) if return_posterior else bestfit_params

@@ -444,6 +444,19 @@ class NMMASamplerTestContainer(test_runners.PoolWorkerSetup):
         self.assert_same_results("serial", "local")
         assert self.read_result("serial").meta_data["pool"] == self.serial_pool
 
+    def test_summary_describes_result_without_samples(self) -> None:
+        assert_succeeded(self.completed_run("serial"))
+        result = self.read_result("serial")
+        summary = self.build_sampler(label="serial").summary(result)
+
+        assert summary["log_evidence"] == result.log_evidence
+        assert summary["n_posterior_samples"] == len(result.posterior)
+        assert summary["sampler_kwargs"] == self.runs["serial"]["sampler_kwargs"]
+        assert summary["pool"] == self.serial_pool
+        max_likelihood = summary["bestfit"]["max_likelihood"]
+        assert max_likelihood["log_likelihood"] == result.posterior.log_likelihood.max()
+        assert set(self.parameter_names) <= set(summary["posterior_quantiles"])
+
     @needs_mpirun
     def test_resumed_run_matches_uninterrupted_run(self) -> None:
         # stopped under mpirun and resumed with more local processes, which

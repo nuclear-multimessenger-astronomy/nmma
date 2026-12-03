@@ -171,11 +171,11 @@ class NMMALikelihoodMixin:
             pass
 
     def post_process_bestfit(self, args, result=None):
-        """Read the best-fit sample from the saved result on disk
-        (via ``read_bestfit_from_posterior(args)``, not from
-        ``result``), convert it, and hand it to ``final_diagnostics``."""
-        bestfit_params = read_bestfit_from_posterior(args)
+        """Read the best-fit sample and hand it to ``final_diagnostics``."""
+        posterior = result.posterior if result else args
+        bestfit_params = read_bestfit_from_posterior(posterior)
         bestfit_params = self.parameter_conversion(bestfit_params)
+        print(f"Best fit parameters: {str(bestfit_params)}")
         return self.final_diagnostics(bestfit_params, args, result)
 
     def check_parameter_equivalencies(self, parameter_names):
