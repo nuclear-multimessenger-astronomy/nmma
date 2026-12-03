@@ -81,7 +81,9 @@ def bilby_init_kwargs(args, likelihood, injection_parameters) -> dict:
 
 def time_storage(func):
     """Decorator that logs how long the wrapped call took, via
-    ``logger.info``."""
+    ``logger.info``.
+    Add to any function for debug purpose, removed from main loop.
+    """
 
     @wraps(func)
     def wrapper(*args, **kwargs):
@@ -126,6 +128,8 @@ class NMMASampler(bs.Sampler):
         The settings of the sampler. Keys in ``nmma_enforced_kwargs`` are
         ignored with a warning, keys unknown to the sampler raise a ValueError,
         and a seed (see ``seed_kwargs``) overrides ``sampling_seed``.
+        ``bilby_defaults: True`` resolves the settings against bilby's
+        defaults instead of ``nmma_default_kwargs`` (see ``default_kwargs``).
     sampling_seed: int, default 42
         Seeds all random number generators of the run (see
         ``seed_random_states``), unless ``sampler_kwargs`` sets a seed.
@@ -164,6 +168,9 @@ class NMMASampler(bs.Sampler):
     )
     # defaults that deviate from bilby's, and settings that only nmma knows
     nmma_default_kwargs = {}
+    # with bilby_defaults: the settings in nmma_default_kwargs that only nmma
+    # knows, at the values that reproduce bilby's sampler
+    bilby_equivalent_kwargs = {}
     # the run control used where the CLI leaves it None
     run_control_defaults = dict(
         check_point_delta_t=1800,
@@ -193,6 +200,8 @@ class NMMASampler(bs.Sampler):
             signal.signal(signum, self.handle_termination_signal)
 
         sampler_kwargs = self.add_cli_sampler_kwargs(dict(sampler_kwargs or {}))
+        # read before bilby resolves the settings against default_kwargs
+        self.bilby_defaults = bool(sampler_kwargs.pop("bilby_defaults", False))
         sampling_seed = self.resolve_sampling_seed(sampler_kwargs, sampling_seed)
         super().__init__(
             likelihood,
@@ -232,7 +241,10 @@ class NMMASampler(bs.Sampler):
     @property
     def default_kwargs(self) -> dict:
         """bilby's defaults of the sampler, updated by
-        ``nmma_default_kwargs``."""
+        ``nmma_default_kwargs``, or, with ``bilby_defaults``, only by
+        ``bilby_equivalent_kwargs``, so that the sampler runs as bilby's."""
+        if self.bilby_defaults:
+            return super().default_kwargs | self.bilby_equivalent_kwargs
         return super().default_kwargs | self.nmma_default_kwargs
 
     @property
@@ -385,7 +397,9 @@ class NMMASampler(bs.Sampler):
 
     def stdout_sampling_log(self, step_info: str) -> None:
         """Overwrite the current terminal line with ``step_info``."""
-        print(f"\033[K {step_info}\r", flush=True)
+        if step_info:
+            sys.stdout.write(f"\033[K {step_info}\r")
+            sys.stdout.flush()
 
     def checkpoint_or_stop(self, it: int) -> bool:
         """Apply the run control at an iteration boundary.
@@ -445,7 +459,6 @@ class NMMASampler(bs.Sampler):
     def plot_current_state(self) -> None:
         """Checkpoint plots; none by default."""
 
-    @time_storage
     def write_sample_dump(self, samples: np.ndarray, weights: np.ndarray) -> None:
         """Rejection sample the current weighted samples into
         ``self.samples_file``.
@@ -455,7 +468,7 @@ class NMMASampler(bs.Sampler):
         """
         rstate = Generator(PCG64(self.sampling_seed))
         samples, keep = rejection_sample(samples, weights, rstate)
-
+        print("")
         logger.info(f"Writing {np.sum(keep)} current samples to {self.samples_file}")
         df = DataFrame(samples, columns=self._search_parameter_keys)
         df.to_parquet(self.samples_file, index=False)
@@ -648,15 +661,9 @@ class Dynesty(NMMASampler, BilbyDynesty):
     nmma_enforced_kwargs = (
         NMMASampler.nmma_enforced_kwargs - set(bs.Sampler.npool_equiv_kwargs)
     ) | {
-        # "nestcheck",
-        # "print_method",
         "rejection_sample_posterior",
         "live_points",
         "use_pool",
-        # "logl_args",
-        # "logl_kwargs",
-        # "ptform_args",
-        # "ptform_kwargs",
         "periodic",
         "reflective",
         "add_live",
@@ -687,7 +694,6 @@ class Dynesty(NMMASampler, BilbyDynesty):
             sampler_kwargs["nlive"] = nlive
         return sampler_kwargs
 
-    @time_storage
     def start_sampler(self, pool):
         """
         Start from a saved state or initialise.
@@ -789,7 +795,6 @@ class Dynesty(NMMASampler, BilbyDynesty):
             pass
         return True
 
-    @time_storage
     def get_initial_points_from_prior(self, pool, find_live):
         """
         Generates a set of initial points, drawn from the prior
@@ -881,7 +886,6 @@ class Dynesty(NMMASampler, BilbyDynesty):
         weights = np.exp(np.asarray(data["logwt"]) - data["logz"][-1])
         return np.asarray(data["v"]), weights
 
-    @time_storage
     def write_current_state(self):
         """Pickle ``self.sampler`` (with ``self.sampling_time`` attached)
         to ``self.resume_file``, via a temp file for an atomic write.
@@ -913,7 +917,6 @@ class Dynesty(NMMASampler, BilbyDynesty):
             self.sampler.loglikelihood = logl_func
             self.sampler.prior_transform = prior_func
 
-    @time_storage
     def plot_current_state(self):
         """Save trace/run/stats checkpoint plots to
         ``{outdir}/{label}_checkpoint_{trace,run,stats}.png``. Each plot

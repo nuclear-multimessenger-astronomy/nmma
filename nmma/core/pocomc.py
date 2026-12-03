@@ -1,12 +1,15 @@
+import os
 import pickle
+import re
 
 import numpy as np
 import pocomc
 import torch
+import zuko
 from pocomc_bilby.plugin import PocoMC as BilbyPocoMC
 from pocomc_bilby.prior import PriorWrapper
 
-from .parallel_sampler import NMMASampler, pooled_log_likelihood, time_storage
+from .parallel_sampler import NMMASampler, pooled_log_likelihood
 from .utils import logger
 
 
@@ -25,6 +28,9 @@ class NMMAPocoMCSampler(pocomc.Sampler):
         At beta=1, retrain the flow only every ``posterior_train_frequency``
         iterations (pocomc default: every iteration). This dominates
         the final iterations at beta=1.
+    pytorch_threads: int, default 1
+        The torch threads of the training (see ``_train``). Unlike pocomc,
+        all other computations of the master run on a single thread!
     """
 
     def __init__(
@@ -33,26 +39,40 @@ class NMMAPocoMCSampler(pocomc.Sampler):
         likelihood,
         iteration_hook,
         posterior_train_frequency: int = 1,
+        pytorch_threads: int = 1,
         **kwargs,
     ):
-        super().__init__(prior, likelihood, **kwargs)
+        super().__init__(prior, likelihood, pytorch_threads=1, **kwargs)
         # hand the pool the bare likelihood: pocomc's FunctionWrapper would make
         # every worker import pocomc, and with it torch
         self.log_likelihood = likelihood
         self.iteration_hook = iteration_hook
         self.posterior_train_frequency = posterior_train_frequency
+        self.pytorch_threads = pytorch_threads
+        # linux only
+        self.widen_affinity = pytorch_threads > 1 and hasattr(os, "sched_setaffinity")
 
     def _train(self, current_particles: dict) -> dict:
-        """pocomc's training, skipped at beta=1 except for every
-        ``posterior_train_frequency``-th iteration."""
-        skip_training = (
+        """Spread only training across multiple nodes, optionally at reduced intervals"""
+
+        # reason to skip training
+        if not (
             current_particles["beta"] == 1.0
             and not self.flow_untrained
             and self.t % self.posterior_train_frequency != 0
-        )
-        if skip_training:
-            return current_particles
-        return super()._train(current_particles)
+        ):
+            if self.widen_affinity:
+                cpus_before = os.sched_getaffinity(0)
+                os.sched_setaffinity(0, range(os.cpu_count()))
+
+            torch.set_num_threads(self.pytorch_threads)
+            current_particles = super()._train(current_particles)
+            torch.set_num_threads(1)
+
+            if self.widen_affinity:
+                os.sched_setaffinity(0, cpus_before)
+
+        return current_particles
 
     def _not_termination(self, current_particles: dict) -> bool:
         """pocomc's termination check, calling ``iteration_hook`` before
@@ -64,12 +84,15 @@ class NMMAPocoMCSampler(pocomc.Sampler):
 
 
 class PocoMC(NMMASampler, BilbyPocoMC):
-    """The driver of pocomc on the master process: initializes or resumes an
-    ``NMMAPocoMCSampler``, runs it with periodic checkpointing at its
+    """The driver of pocomc on the master process:
+    Run ``NMMAPocoMCSampler`` with periodic checkpointing at its
     iteration boundaries, and formats the final bilby Result.
 
     The settings of the sampler are those of pocomc_bilby's ``PocoMC``,
     except for ``nmma_default_kwargs``.
+    Additional MPI optimisation arguments include:
+    ``flow_passes`` rebuilds pocomc's ``flow`` with faster inverse (see ``build_flow``)
+    ``pytorch_threads`` sets the threads of the training only (see NMMAPocoMCSampler).
     """
 
     nmma_enforced_kwargs = NMMASampler.nmma_enforced_kwargs | {
@@ -81,8 +104,14 @@ class PocoMC(NMMASampler, BilbyPocoMC):
         evaluate_constraints_in_prior=False,
         balance_particles=True,
         posterior_train_frequency=3,
+        flow_passes=2,
     )
-    run_control_defaults = NMMASampler.run_control_defaults | dict(n_check_point=3)
+    bilby_equivalent_kwargs = dict(
+        balance_particles=False,
+        posterior_train_frequency=1,
+        flow_passes=None,
+    )
+    run_control_defaults = NMMASampler.run_control_defaults | dict(n_check_point=5)
     # settings among pocomc_bilby's init_kwargs that only the wrapper knows
     wrapper_init_keys = {"evaluate_constraints_in_prior"}
 
@@ -96,6 +125,19 @@ class PocoMC(NMMASampler, BilbyPocoMC):
         """The settings of ``pocomc.Sampler.run`` in pocomc_bilby's
         ``PocoMC``."""
         return set(self.run_kwargs)
+
+    def checked_sampler_kwargs(self, sampler_kwargs: dict) -> dict:
+        """``NMMASampler.checked_sampler_kwargs``, with the particle number
+        that is missing next to a given one set to None, so that
+        ``_verify_kwargs_against_default_kwargs`` derives it from the given
+        one instead of taking pocomc_bilby's default."""
+        checked = super().checked_sampler_kwargs(sampler_kwargs)
+        particle_keys = {"n_active", "n_effective"}
+        given = particle_keys & set(checked)
+        if len(given) == 1:
+            (missing,) = particle_keys - given
+            checked[missing] = None
+        return checked
 
     def _verify_kwargs_against_default_kwargs(self):
         """Fill in a missing particle number as pocomc would, so that
@@ -154,7 +196,6 @@ class PocoMC(NMMASampler, BilbyPocoMC):
             )
         self.external_init_kwargs.update(n_active=bal_n_active, n_effective=bal_n_eff)
 
-    @time_storage
     def start_sampler(self, pool) -> None:
         """Build the sampler for ``pool`` and resume it from
         ``self.resume_file`` if that exists.
@@ -164,6 +205,7 @@ class PocoMC(NMMASampler, BilbyPocoMC):
         pool: a Schwimmbad-pool object
         """
         self.balance_to_pool(pool.size)
+        flow = build_flow(self.kwargs["flow"], self.ndim, self.kwargs["flow_passes"])
         self.sampler = NMMAPocoMCSampler(
             prior=PriorWrapper(
                 self.priors,
@@ -179,7 +221,7 @@ class PocoMC(NMMASampler, BilbyPocoMC):
             reflective=self._get_pocomc_boundaries("reflective"),
             output_dir=self.outdir,
             output_label=self.label,
-            **self.external_init_kwargs,
+            **self.external_init_kwargs | dict(flow=flow),
         )
         if self.resume_file.is_file():
             self.read_current_state()
@@ -204,6 +246,8 @@ class PocoMC(NMMASampler, BilbyPocoMC):
         """Log string for the current iteration, e.g.
         #:12|beta:0.0213|ESS:512|logz:-23.418|acc:0.412|steps:6|calls:9216
         """
+        if self.kwargs["progress"]:
+            return ""
         particles = self.sampler.current_particles
         return (
             f"#:{self.sampler.t}|beta:{particles['beta']:.3g}"
@@ -232,7 +276,6 @@ class PocoMC(NMMASampler, BilbyPocoMC):
         samples, weights, _, _ = self.sampler.posterior()
         return samples, weights
 
-    @time_storage
     def write_current_state(self) -> None:
         """Write the sampler state to ``self.resume_file``, without the
         attributes ``start_sampler`` rebuilds,
@@ -253,6 +296,8 @@ class PocoMC(NMMASampler, BilbyPocoMC):
                 "log_likelihood",
                 "iteration_hook",
                 "posterior_train_frequency",
+                "pytorch_threads",
+                "widen_affinity",
             }
         }
         checkpoint = dict(
@@ -331,3 +376,60 @@ class PocoMC(NMMASampler, BilbyPocoMC):
 
 class StopSampling(Exception):
     """Raised from the iteration hook to stop pocomc early."""
+
+
+def build_flow(flow: str, n_dim: int, passes: int | None) -> str | zuko.flows.Flow:
+    """pocomc's normalizing flow ``flow`` for ``n_dim`` parameters, with its
+    inverse computed in ``passes`` sequential passes.
+
+    pocomc's flows are fully autoregressive: inverting them, as every MCMC step
+    of the master does for all active particles, takes ``n_dim`` sequential
+    network evaluations per transform. With ``passes=2``, the same
+    architecture is a coupling flow, whose inverse takes two.
+
+    Parameters
+    ----------
+    flow: str
+        One of pocomc's flows, e.g. "nsf6" (a neural spline flow of 6
+        transforms) or "maf3" (a masked autoregressive flow of 3).
+    n_dim: int
+        The number of parameters.
+    passes: int or None
+        The number of sequential passes of the inverse. If None, ``flow`` is
+        returned unchanged, for pocomc to build its own flow.
+
+    Returns
+    -------
+    str or zuko.flows.Flow
+        ``flow``, or the flow built with pocomc's architecture (see
+        ``pocomc.flow.Flow``) and ``passes``.
+
+    Raises
+    ------
+    ValueError
+        If ``passes`` is given, but ``flow`` is not one of pocomc's flows.
+    """
+    if passes is None:
+        return flow
+    match = re.fullmatch(r"(maf|nsf)(\d+)", str(flow))
+    if match is None:
+        raise ValueError(
+            f"flow_passes={passes} needs one of pocomc's flows, e.g. 'nsf6', "
+            f"not {flow!r}."
+        )
+    kind, transforms = match[1], int(match[2])
+    # pocomc's architecture: three hidden layers of the next power of two
+    # above 3 * n_dim, but at least 32 units, and splines of 8 bins
+    hidden_layers = 3
+    min_hidden_units = 32
+    spline_bins = 8
+    n_hidden = max(2 ** (3 * n_dim - 1).bit_length(), min_hidden_units)
+    shared = dict(
+        transforms=transforms,
+        hidden_features=[n_hidden] * hidden_layers,
+        residual=True,
+        passes=passes,
+    )
+    if kind == "maf":
+        return zuko.flows.MAF(n_dim, **shared)
+    return zuko.flows.NSF(features=n_dim, bins=spline_bins, **shared)

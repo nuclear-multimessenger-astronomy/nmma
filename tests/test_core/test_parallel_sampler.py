@@ -292,10 +292,12 @@ class NMMASamplerTestContainer(test_runners.PoolWorkerSetup):
         restored.restore_random_states(states)
         assert self.draw_from_random_states(restored) == draws
 
-    def test_default_sampler_kwargs_match_bilby(self) -> None:
-        sampler = self.build_sampler(sampler_kwargs={})
+    def bilby_kwargs(self, sampler: NMMASampler) -> dict:
+        """The settings of bilby's sampler for the CLI arguments of
+        ``sampler``, with the instance-bound settings taken from ``sampler``."""
         _, sampler_kwargs = sampler_settings_from_args(sampler.args)
         sampler_kwargs = sampler.add_cli_sampler_kwargs(sampler_kwargs)
+        sampler_kwargs.pop("bilby_defaults", None)
         bilby_sampler = self.bilby_class(
             self.likelihood,
             self.prior,
@@ -304,10 +306,28 @@ class NMMASamplerTestContainer(test_runners.PoolWorkerSetup):
             soft_init=True,
             **sampler_kwargs,
         )
-        expected = bilby_sampler.kwargs | self.sampler_class.nmma_default_kwargs
-        for key in self.instance_bound_settings:
-            expected[key] = sampler.kwargs[key]
+        bound = {key: sampler.kwargs[key] for key in self.instance_bound_settings}
+        return bilby_sampler.kwargs | bound
+
+    def test_default_sampler_kwargs_match_bilby(self) -> None:
+        sampler = self.build_sampler(sampler_kwargs={})
+        expected = self.bilby_kwargs(sampler) | self.sampler_class.nmma_default_kwargs
         assert sampler.kwargs == expected
+
+    def test_bilby_defaults_restore_bilby_kwargs(self) -> None:
+        sampler = self.build_sampler(sampler_kwargs=dict(bilby_defaults=True))
+        assert sampler.bilby_defaults
+        expected = (
+            self.bilby_kwargs(sampler) | self.sampler_class.bilby_equivalent_kwargs
+        )
+        assert sampler.kwargs == expected
+
+    def test_bilby_equivalent_kwargs_cover_nmma_only_settings(self) -> None:
+        sampler = self.build_sampler(sampler_kwargs={})
+        nmma_only_settings = set(self.sampler_class.nmma_default_kwargs) - set(
+            self.bilby_kwargs(sampler)
+        )
+        assert set(self.sampler_class.bilby_equivalent_kwargs) == nmma_only_settings
 
     def test_unknown_sampler_kwargs_raise(self) -> None:
         unknown_sampler_setting = "not_a_sampler_setting"
