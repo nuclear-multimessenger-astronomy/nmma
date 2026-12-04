@@ -469,7 +469,6 @@ class NMMASampler(bs.Sampler):
         """
         rstate = Generator(PCG64(self.sampling_seed))
         samples, keep = rejection_sample(samples, weights, rstate)
-        print("")
         logger.info(f"Writing {np.sum(keep)} current samples to {self.samples_file}")
         df = DataFrame(samples, columns=self._search_parameter_keys)
         df.to_parquet(self.samples_file, index=False)
@@ -477,7 +476,6 @@ class NMMASampler(bs.Sampler):
     def dump_checkpoint(self, obj) -> None:
         """Atomically pickle ``obj`` to ``self.resume_file``, via a temp
         file, so an interruption never leaves a broken resume file."""
-        print("")
         cp_time = self.sampling_time
         if self.resume_file.is_file():
             cp_time = time() - self.resume_file.stat().st_mtime
@@ -810,6 +808,12 @@ class Dynesty(NMMASampler, BilbyDynesty):
             )
             self.sampling_time = 0.0
 
+        if 2 * self.sampler.queue_size < pool.size:
+            raise ValueError(
+                f"You have set queue size {self.sampler.queue_size}, but"
+                f" pool size {pool.size}. This is highly inefficient."
+                f"Please increase your queue size to at least {pool.size}"
+            )
         if self.sampler.queue_size < pool.size:
             logger.warning(
                 f"queue_size={self.sampler.queue_size} is smaller than the "
@@ -926,6 +930,10 @@ class Dynesty(NMMASampler, BilbyDynesty):
         custom_str = [f"#: {niter:d}"] + mid_str
         custom_str = "|".join(custom_str).replace(" ", "")
         return custom_str
+
+    def stdout_sampling_log(self, step_info: str) -> None:
+        """Overwrite the current terminal line with ``step_info``."""
+        print(f"\033[K {step_info}\r", flush=True)
 
     def current_weighted_samples(self) -> tuple[np.ndarray, np.ndarray]:
         """The dead points so far and their importance weights."""
