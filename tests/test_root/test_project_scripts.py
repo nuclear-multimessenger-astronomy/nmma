@@ -125,9 +125,9 @@ class TestScriptDispatch:
             {"args.label": label, "args.em_model": [KILONOVA_MODEL]},
         ),
         "nmma-analysis": (
-            ["--data-dump", "{outdir}/smoke_data_dump.pickle"],
-            "nmma.joint.main.analysis_runner",
-            {"data_dump": "{outdir}/smoke_data_dump.pickle"},
+            ["{outdir}/config.ini"],
+            "nmma.joint.main.find_data_dump",
+            {"outdir": "{outdir}", "label": label},
         ),
         "lightcurve-analysis": (
             [

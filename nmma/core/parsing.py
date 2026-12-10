@@ -134,7 +134,7 @@ def nmma_base_parsing(parsing_func, cli_args=None, return_parser=False):
     return parser.parse_args(cli_args)
 
 
-def check_for_config(cli_args, parents=[], drop_config=True):
+def check_for_config(cli_args, parents=[], drop_config=True, **parser_kwargs):
     """If ``cli_args`` starts with a config file (via -c/--config/--ini,
     or just as the first positional arg), build a configargparse parser
     pre-loaded with it (YAML or INI/TOML/CFG, by extension) and drop it
@@ -149,6 +149,9 @@ def check_for_config(cli_args, parents=[], drop_config=True):
     drop_config: bool, default True
         Whether to remove the config file argument from the returned
         ``cli_args``.
+    **parser_kwargs
+        Passed to the configargparse parser, e.g.
+        ``ignore_unknown_config_file_keys``.
 
     Returns
     -------
@@ -179,6 +182,7 @@ def check_for_config(cli_args, parents=[], drop_config=True):
                     default_config_files=[first_arg],
                     parents=parents,
                     config_file_parser_class=pc,
+                    **parser_kwargs,
                 )
                 # the config file itself, e.g. to write sub-runs based on it
                 parser.set_defaults(base_config=str(Path(first_arg).resolve()))
@@ -196,15 +200,33 @@ def check_for_config(cli_args, parents=[], drop_config=True):
             )
             sys.exit(1)
     if parents:
-        return configargparse.ArgumentParser(add_help=False, parents=parents), cli_args
+        parser = configargparse.ArgumentParser(
+            add_help=False, parents=parents, **parser_kwargs
+        )
+        return parser, cli_args
     return argparse.ArgumentParser(), cli_args
 
 
 def base_analysis_parsing(parser):
-    """Add CLI args shared by all single-messenger analyses: Hubble/
-    cosmology sampling, sampling seed, sampler kwargs (all settings of the
-    sampler itself), checkpointing cadence, and core run controls (cpus,
-    nlive, iteration/time limits, etc).
+    """Add CLI args shared by all analyses: those that set up the likelihood
+    (see ``likelihood_setup_parsing``) and those of the sampling (see
+    ``sampling_parsing``).
+
+    Parameters
+    ----------
+    parser: argparse.ArgumentParser
+
+    Returns
+    -------
+    argparse.ArgumentParser
+    """
+    return sampling_parsing(likelihood_setup_parsing(parser))
+
+
+def likelihood_setup_parsing(parser):
+    """Add CLI args that shape the likelihood: Hubble/cosmology sampling and
+    data cuts. A joint analysis takes them from its data dump, since they
+    are fixed by its generation.
 
     Parameters
     ----------
@@ -230,6 +252,27 @@ def base_analysis_parsing(parser):
         "--cosmology",
         help="Name of the cosmology to be used, see astropy.cosmology for available cosmologies (implicit default: Planck18)",
     )
+    parser.add_argument(
+        "--allow-data-cuts",
+        action="store_true",
+        help="Allow automatic cutting of data to workflow needs (default: False)",
+    )
+    return parser
+
+
+def sampling_parsing(parser):
+    """Add CLI args of the sampling: sampling seed, sampler kwargs (all
+    settings of the sampler itself), checkpointing cadence, core run controls
+    (cpus, nlive, iteration/time limits, etc.) and output.
+
+    Parameters
+    ----------
+    parser: argparse.ArgumentParser
+
+    Returns
+    -------
+    argparse.ArgumentParser
+    """
     parser.add_argument(
         "--sampling-seed",
         "--seed",
@@ -308,11 +351,6 @@ def base_analysis_parsing(parser):
         "--checkpoint-plot",
         action="store_true",
         help="Whether to generate analytical check-point plots",
-    )
-    parser.add_argument(
-        "--allow-data-cuts",
-        action="store_true",
-        help="Allow automatic cutting of data to workflow needs (default: False)",
     )
     parser.add_argument(
         "--plot", action="store_true", help="create characteristic plot"
