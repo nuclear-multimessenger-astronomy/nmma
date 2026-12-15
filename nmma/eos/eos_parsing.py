@@ -28,8 +28,7 @@ def tabulated_eos_parsing(parser):
 
 
 def eos_parsing(parser):
-    """Add CLI args for on-the-fly EOS generation (``--emulator-metadata``,
-    ``--micro-eos-model``) and for the astrophysical constraints
+    """Add CLI args for on-the-fly EOS generation and for the astrophysical constraints
     (``--lower-mtov*``, ``--upper-mtov*``, ``--mass-radius*``) evaluated
     against it or a tabulated EOS.
 
@@ -56,12 +55,15 @@ def eos_parsing(parser):
         help="Whether to apply spin corrections on NS parameters. Default: False.",
     )
 
-    eos_input_parser.add("--emulator-path", help="Path(s) to the TOV emulator model.")
-
     eos_input_parser.add(
+        "--emulator",
+        "--emulator-path",
         "--emulator-metadata",
         type=yaml_parse,
-        help="dict or path to dict with further metadata for the TOV emulator",
+        help=(
+            "TOV emulator: path to an emulator file carrying its own metadata "
+            "(.npz, preferred), or a dict of metadata including the 'emulator_path'"
+        ),
     )
 
     ### args to set up eos likelihood evaluation based on constraints

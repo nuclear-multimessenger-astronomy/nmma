@@ -316,18 +316,29 @@ def load_in_posteriors(injection_df, event_to_loop, args):
     return probs_EM, probs_GW
 
 
-def main():
-    """CLI entrypoint: estimate the GW+EM H0 trend across injected events and write it to disk.
+def main(args=None):
+    """Entry point of the ``gwem-Hubble-estimate`` command: parse the arguments
+    (if not given) and run ``estimate_H0_trend``."""
+    if args is None:
+        args = nmma_base_parsing(Hubble_parser)
+    estimate_H0_trend(args)
 
-    Parses via `Hubble_parser`, loads the event list (from
+
+def estimate_H0_trend(args):
+    """Estimate the GW+EM H0 trend across injected events and write it to disk.
+
+    Loads the event list (from
     `--detections-file` or `range(args.Nevent)`) and injection table,
     builds per-event H0 posteriors via `load_in_posteriors`, runs
     `H0_means_from_probs` over a flat H0 prior in [5, 120], and writes
     the per-event-count GW/EM/total median and asymmetric error trend
     to 'GW_EM_H0_trend_{args.output_label}.dat'.
-    """
 
-    args = nmma_base_parsing(Hubble_parser)
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed by ``Hubble_parser``.
+    """
     # load the detectable events
     try:
         if args.detections_file:

@@ -266,7 +266,20 @@ class CosmologyConverter:
         params, _ = convert_to_lal_binary_neutron_star_parameters(params)
         return self.source_frame_masses(params)
 
-    def get_cosmo_grids(self, distance_min, distance_max):
+    def get_cosmo_grids(self, distance_min, distance_max, n_grid_points=200):
+        """Grids of luminosity distance and redshift between ``distance_min``
+        and ``distance_max`` (in Mpc), for interpolating the redshift.
+
+        Parameters
+        ----------
+        distance_min, distance_max : float
+            The luminosity distance range of the grids, in Mpc.
+
+        Returns
+        -------
+        tuple of numpy.ndarray
+            The luminosity distances (in Mpc) and the redshifts of the grid.
+        """
         if distance_min < 0:
             raise ValueError("Luminosity distances must be positive.")
         elif distance_min > distance_max:
@@ -281,7 +294,7 @@ class CosmologyConverter:
         zmax = cosmo.z_at_value(
             self.cosmology.luminosity_distance, distance_max * units.Mpc
         )
-        z_grid = np.geomspace(zmin, zmax, 50)
+        z_grid = np.geomspace(zmin, zmax, n_grid_points)
         dist_grid = self.cosmology.luminosity_distance(z_grid)
         return dist_grid.value, z_grid.value
 
@@ -379,22 +392,27 @@ class CosmologyConverter:
         return parameters
 
     @classmethod
-    def from_priors(cls, priors):
+    def from_priors(cls, priors, cosmology=None):
         """Set up the cosmology conversion function based on the provided priors.
 
         Parameters
         ----------
         priors : dict
             Dictionary of priors for the model parameters.
+        cosmology : str or astropy.cosmology.Cosmology, optional
+            The cosmology to convert in. If None, that of the
+            ``luminosity_distance`` prior, if it has one, else the default.
 
         """
+        if priors is None:
+            return cls(cosmology)
 
         has_redshift = "redshift" in priors
         has_dlum = "luminosity_distance" in priors
         has_H0 = "Hubble_constant" in priors
-        use_cosmo = None
+        use_cosmo = cosmology
 
-        if has_dlum:
+        if use_cosmo is None and has_dlum:
             use_cosmo = getattr(priors["luminosity_distance"], "cosmology", None)
 
         converter = cls(cosmology=use_cosmo)
@@ -1998,7 +2016,7 @@ class MultimessengerConversion:
         raise NotImplementedError("from_args not yet implemented")
 
     @classmethod
-    def from_dict(cls, instruction_dict):
+    def from_dict(cls, instruction_dict, priors=None):
         """
         Build a conversion chain from an instruction dict.
 
@@ -2009,20 +2027,18 @@ class MultimessengerConversion:
         Parameters
         ----------
         instruction_dict : dict
+        priors : dict, optional
+            The priors of the parameters to convert. If given, the cosmology
+            conversion is set up for them (see :func:`cosmology_conversion`).
 
         Returns
         -------
         MultimessengerConversion
         """
-        conversions = []
-
         # NOTE: Order matters!!!
-        if "cosmo" in instruction_dict:
-            cosmo_converter = CosmologyConverter(instruction_dict["cosmo"])
-            cosmo_converter.conversion_function = cosmo_converter.cosmology_to_distance
-        else:
-            cosmo_converter = CosmologyConverter()
-        conversions.append(cosmo_converter)
+        conversions = [
+            CosmologyConverter.from_priors(priors, instruction_dict.get("cosmo"))
+        ]
 
         if "gw" in instruction_dict:
             conversions.append(instruction_dict["gw"])

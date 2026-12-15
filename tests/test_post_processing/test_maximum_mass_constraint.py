@@ -1,21 +1,24 @@
 import pickle
-import shutil
-from argparse import Namespace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 from bilby.core.prior import PriorDict, WeightedCategorical
+from bilby.core.result import Result
+from helpers import (
+    DATA_DIR,
+    EOS_MACRO_DIR,
+    EOS_MICRO_DIR,
+    N_EOS_MACRO,
+    eos_macro_generator,
+)
 
 from nmma.core.parsing import nmma_base_parsing
-from nmma.eos.eos_processing import EoSConverter, TabulatedEoSGenerator
+from nmma.eos.eos_processing import EoSConverter
 from nmma.post_processing import maximum_mass_constraint as mmc
 from nmma.post_processing.parser import maximum_mass_parser
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
-EOS_MACRO_DIR = DATA_DIR / "eos_macro"
-EOS_MICRO_DIR = DATA_DIR / "eos_micro"
 PRIOR_FILE = DATA_DIR / "maximum_mass_resampling.prior"
 JOINT_POSTERIOR_FILE = DATA_DIR / "GW+KN+GRB_posterior.dat"
 
@@ -25,21 +28,35 @@ def read_columns(eos_file: Path, usecols: list[int]) -> np.ndarray:
     return np.loadtxt(eos_file, usecols=usecols).T
 
 
+def parse_maximum_mass_args(outdir: Path, label: str):
+    "Arguments of a postmerger inference on the test data"
+    return nmma_base_parsing(
+        maximum_mass_parser,
+        [
+            "--outdir", str(outdir),
+            "--label", label,
+            "--prior", str(PRIOR_FILE),
+            "--joint-posterior", str(JOINT_POSTERIOR_FILE),
+            "--eos-path-macro", str(EOS_MACRO_DIR),
+            "--eos-path-micro", str(EOS_MICRO_DIR),
+        ],
+    )  # fmt: skip
+
+
 class TestTabulatedMicroEoS:
-    n_eos = 10
     eos_index = 3
-    gravitational_mass = 1.4
     macro_columns = [0, 1, 3]  # radius, mass, central pressure
     micro_columns = [0, 1, 2]  # density, energy density, pressure
 
-    def setup_method(self) -> None:
-        self.micro_eos = mmc.TabulatedMicroEoS(EOS_MICRO_DIR, EOS_MACRO_DIR)
-        self.eos_file = f"{self.eos_index + 1}.dat"
+    @classmethod
+    def setup_class(cls) -> None:
+        cls.micro_eos = mmc.TabulatedMicroEoS(EOS_MICRO_DIR, EOS_MACRO_DIR)
+        cls.eos_file = f"{cls.eos_index + 1}.dat"
 
     def test_init_reads_all_tables(self) -> None:
-        assert self.micro_eos.Neos == self.n_eos
-        assert len(self.micro_eos.tables) == self.n_eos
-        assert len(self.micro_eos.macro_tables) == self.n_eos
+        assert self.micro_eos.Neos == N_EOS_MACRO
+        assert len(self.micro_eos.tables) == N_EOS_MACRO
+        assert len(self.micro_eos.macro_tables) == N_EOS_MACRO
 
     def test_tables_hold_the_selected_columns(self) -> None:
         expected_macro = read_columns(EOS_MACRO_DIR / self.eos_file, self.macro_columns)
@@ -60,24 +77,28 @@ class TestTabulatedMicroEoS:
         expected = self.micro_eos.baryonic_mass(tov_mass, self.eos_index)
 
         assert self.micro_eos.tov_baryonic_mass(self.eos_index) == expected
-        assert self.micro_eos._tov_baryonic_masses == {self.eos_index: expected}
+        assert self.micro_eos._tov_baryonic_masses[self.eos_index] == expected
 
 
 class TestPostmergerLikelihood:
     sample_index = 0
     # a disk of a solar mass leaves too little baryonic mass for a collapse
     log10_mdisk_too_heavy = 0.0
+    n_posterior_eos_draws = 50
+
+    @classmethod
+    def setup_class(cls) -> None:
+        cls.posterior = pd.read_csv(JOINT_POSTERIOR_FILE, header=0, delimiter=" ")
+        eos_converter = EoSConverter(generator=eos_macro_generator())
+        micro_eos = mmc.TabulatedMicroEoS(EOS_MICRO_DIR, EOS_MACRO_DIR)
+        cls.likelihood = mmc.PostmergerLikelihood(
+            cls.posterior, eos_converter, micro_eos
+        )
 
     def setup_method(self) -> None:
-        posterior = pd.read_csv(JOINT_POSTERIOR_FILE, header=0, delimiter=" ")
-        eos_converter = EoSConverter(
-            generator=TabulatedEoSGenerator(Namespace(eos_data=EOS_MACRO_DIR))
-        )
-        micro_eos = mmc.TabulatedMicroEoS(EOS_MICRO_DIR, EOS_MACRO_DIR)
-        self.likelihood = mmc.PostmergerLikelihood(posterior, eos_converter, micro_eos)
         kde_params = self.likelihood.kde_params
-        self.parameters = posterior.iloc[self.sample_index][kde_params]
-        self.parameters = self.parameters.to_dict()
+        sample = self.posterior.iloc[self.sample_index][kde_params]
+        self.parameters = sample.to_dict()
         self.kde_point = [self.parameters[key] for key in kde_params]
 
     def test_collapsing_remnant_gives_the_kde_density(self) -> None:
@@ -95,45 +116,47 @@ class TestPostmergerLikelihood:
             self.likelihood.log_likelihood(self.parameters)
         )
 
+    def test_final_diagnostics(self) -> None:
+        label = "diagnostics"
+        eos_draws = np.arange(self.n_posterior_eos_draws) % N_EOS_MACRO
+        result = Result(posterior=pd.DataFrame({"EOS": eos_draws}))
+        args = parse_maximum_mass_args(self.outdir, label)
+        self.likelihood.final_diagnostics({}, args, result)
+        assert (self.outdir / f"{label}_TOV_mass.png").is_file()
 
-class TestMain:
-    n_eos = 10
+
+class TestMaximumMassResampling:
+    """The inference reaches bilby_sampling with priors over the tabulated EOSs
+    and a likelihood of the joint posterior; sampling itself is tested with the
+    samplers, and the diagnostics with the likelihood."""
+
     kepler_parameters = ["ratio_R", "delta"]
-    prior = str(PRIOR_FILE)
-    outdir = Path("outdir_maximum_mass")
     label = "maximum_mass_test"
-
-    def teardown_method(self) -> None:
-        shutil.rmtree(self.outdir, ignore_errors=True)
+    sample_index = 0
 
     def test_postmerger_priors_add_a_categorical_eos(self) -> None:
-        priors = mmc.setup_postmerger_priors(PriorDict(self.prior), self.n_eos)
+        priors = mmc.setup_postmerger_priors(PriorDict(str(PRIOR_FILE)), N_EOS_MACRO)
         assert isinstance(priors["EOS"], WeightedCategorical)
-        assert priors["EOS"].ncategories == self.n_eos
+        assert priors["EOS"].ncategories == N_EOS_MACRO
         assert set(priors) == set(mmc.PostmergerLikelihood.kde_params)
 
     def test_kepler_priors_are_required_with_use_M_max(self) -> None:
-        prior = PriorDict(self.prior)
+        prior = PriorDict(str(PRIOR_FILE))
         with pytest.raises(ValueError, match="|".join(self.kepler_parameters)):
-            mmc.setup_postmerger_priors(prior, self.n_eos, use_M_max=True)
+            mmc.setup_postmerger_priors(prior, N_EOS_MACRO, use_M_max=True)
 
-    def test_main_samples_and_runs_final_diagnostics(self) -> None:
-        args = nmma_base_parsing(
-            maximum_mass_parser,
-            [
-                "--outdir", str(self.outdir),
-                "--label", self.label,
-                "--prior", str(PRIOR_FILE),
-                "--joint-posterior", str(JOINT_POSTERIOR_FILE),
-                "--eos-path-macro", str(EOS_MACRO_DIR),
-                "--eos-path-micro", str(EOS_MICRO_DIR),
-                "--sampler", "dynesty",
-                "--nlive", str(32),
-                "--sampler-kwargs", "{dlogz: 5, naccept: 5}",
-                "--cpus", "1",
-                "--plot",
-            ],
-        )  # fmt: skip
+    def test_main_reaches_sampling(self, monkeypatch) -> None:
+        reached = {}
+
+        def record(likelihood, priors, args):
+            reached.update(likelihood=likelihood, priors=priors, args=args)
+
+        monkeypatch.setattr(mmc, "bilby_sampling", record)
+        args = parse_maximum_mass_args(self.outdir, self.label)
         mmc.main(args)
-        assert (self.outdir / f"{self.label}_result.json").is_file()
-        assert (self.outdir / f"{self.label}_TOV_mass.png").is_file()
+
+        assert reached["args"] is args
+        assert reached["priors"]["EOS"].ncategories == N_EOS_MACRO
+        posterior = pd.read_csv(JOINT_POSTERIOR_FILE, header=0, delimiter=" ")
+        sample = posterior.iloc[self.sample_index][list(reached["priors"])]
+        assert np.isfinite(reached["likelihood"].log_likelihood(sample.to_dict()))

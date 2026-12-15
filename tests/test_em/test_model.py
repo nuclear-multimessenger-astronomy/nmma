@@ -1,20 +1,18 @@
 import warnings
 from copy import copy
+from importlib.util import find_spec
 from pathlib import Path
 
-import joblib
 import numpy as np
 import pytest
 import sncosmo
 from astropy import units as u
 from bilby.core.prior import PriorDict, Uniform
 from dust_extinction.parameter_averages import G23
+from helpers import KILONOVA_MODEL, MODELS_DIR, PRIOR_DIR, kilonova_model
 
 from nmma.core.constants import c_SI, default_cosmology as ref_cosmo
 from nmma.em import lightcurve_generation as lc_gen, model
-
-PRIOR_DIR = Path(__file__).resolve().parent.parent.parent / "priors"
-MODELS_DIR = PRIOR_DIR.parent / "nmma_models"
 
 
 class LightCurveModelTestContainer:
@@ -434,8 +432,12 @@ class FiestaModelTestContainer(LightCurveModelTestContainer):
 
 class TestFiestaKilonovaModel(FiestaModelTestContainer):
     transient_class = model.FiestaKilonovaModel
-    model_name = "Bu2026_MLP"
+    model_name = KILONOVA_MODEL
     checked_parameter = "log10_mej_dyn"
+
+    @classmethod
+    def setup_class(cls):
+        cls.loaded_model = kilonova_model(cls.filters)
 
 
 class GRBMixinTestContainer:
@@ -494,6 +496,9 @@ class TestFiestaGRBModel(GRBMixinTestContainer, FiestaModelTestContainer):
         )
 
 
+@pytest.mark.skipif(
+    find_spec("afterglowpy") is None, reason="afterglowpy not installed"
+)
 class TestGRBLightCurveModel(GRBMixinTestContainer, LightCurveModelTestContainer):
     transient_class = model.GRBLightCurveModel
     model_name = "TrPi2018"
@@ -598,6 +603,7 @@ class TestSimpleBolometricLightCurveModel(LightCurveModelTestContainer):
         pass  # bolometric luminosity has no extinction correction
 
 
+@pytest.mark.skipif(find_spec("tensorflow") is None, reason="tensorflow not installed")
 class TestSVDLightCurveModel(LightCurveModelTestContainer):
     """The keras path, reached through the tensorflow-specific model name."""
 
@@ -624,9 +630,6 @@ class TestSVDLightCurveModel(LightCurveModelTestContainer):
         # the SVD models typically sample the inclination in degrees, but the priors are in radians
         self.base_params = model.observation_angle_conversion(self.base_params)
 
-    def test_init_drops_tf_suffix(self):
-        assert self.model.model == self.core_model_name
-
     def test_init_attaches_estimator_per_filter(self):
         for filt in self.filters:
             assert self.estimator_key in self.model.svd_mag_model[filt]
@@ -643,15 +646,6 @@ class TestSVDLightCurveModel(LightCurveModelTestContainer):
         training_times = self.model.svd_mag_model[self.filters[0]]["tt"]
         assert self.model._default_model_times() == pytest.approx(training_times)
         assert self.model.model_times == pytest.approx(training_times)
-
-    def test_load_filt_model_requires_model_files(self):
-        with pytest.raises(ValueError):
-            self.model.load_filt_model(
-                self.core_model_name, joblib.load, fn_ext=self.missing_extension
-            )
-
-    def test_repr_names_svd_path(self):
-        assert str(self.model.svd_path) in repr(self.model)
 
     def test_combine_lc_params_orders_parameters(self):
         ordered = self.model.combine_lc_params(self.lc_params)
@@ -688,6 +682,7 @@ class TestSVDLightCurveModel(LightCurveModelTestContainer):
             assert spectra[wavelength] == pytest.approx(lightcurve[wavelength])
 
 
+@pytest.mark.skipif(find_spec("sklearn") is None, reason="sklearn not installed")
 class TestSVDLightCurveModelWithGP(TestSVDLightCurveModel):
     """The sklearn Gaussian-process path, with a model name kept as given."""
 

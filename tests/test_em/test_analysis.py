@@ -1,19 +1,24 @@
 import copy
-import shutil
-from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
+from helpers import (
+    EXAMPLE_DIR,
+    KILONOVA_MODEL,
+    KILONOVA_PRIOR,
+    KILONOVA_TRANSIENT_CLASS,
+)
 
+from nmma.core.runners import sub_run_args, sub_run_changes
+from nmma.core.utils import injection_from_prior
 from nmma.em import analysis, em_parsing, utils
 from nmma.em.model import SimpleBolometricLightCurveModel
 
-DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+EXAMPLE_CONFIG = EXAMPLE_DIR / "multi_config_analysis" / "config.yaml"
 
 
 class AnalysisTestsContainer:
-    outdir = Path(__file__).with_name("outdir")
     filters = ["ztfr"]
     generation_seed = 42
 
@@ -23,21 +28,17 @@ class AnalysisTestsContainer:
             em_parsing.multi_wavelength_analysis_parser, []
         )
         overrides = dict(
-            em_transient_class="fiesta_kn",
-            em_model="Bu2026_MLP",
+            em_transient_class=KILONOVA_TRANSIENT_CLASS,
+            em_model=KILONOVA_MODEL,
             label=cls.label,
             outdir=str(cls.outdir),
-            prior_file=str(DATA_DIR / "Bu2026_simplified.prior"),
+            prior_file=str(KILONOVA_PRIOR),
             filters=cls.filters,
             injection=True,
             generation_seed=cls.generation_seed,
         )
         for key, value in overrides.items():
             setattr(cls.args, key, value)
-
-    @classmethod
-    def teardown_class(cls):
-        shutil.rmtree(cls.outdir, ignore_errors=True)
 
 
 class TestDataFiltering:
@@ -235,15 +236,52 @@ class TestAnalysisSetup(AnalysisTestsContainer):
         assert np.isfinite(logl_loose)
         assert logl_tight > logl_loose
 
-    def test_integration(self):
-        self.args.sampler = "dynesty"
-        # bilby ignores maxiter while checkpointing
-        self.args.sampler_kwargs = {
-            "maxiter": 10,
-            "check_point": False,
-            "rejection_sample_posterior": False,
-        }
-        analysis.multi_analysis_loop(self.args, analysis.analysis_setup)
+
+class TestAnalysisSetupOfSweep:
+    """analysis_setup of every sub-run of the example sweep config, with the
+    kilonova surrogate in place of its model. The config has no injection file:
+    each sub-run injects a draw from its prior, seeded with its generation seed,
+    and simulates its own light curve. The sweep itself is tested with
+    multi_analysis_loop."""
+
+    reference_run = "reference"
+    reseeded_run = "seed_43"
+
+    @classmethod
+    def setup_class(cls):
+        # the prior given absolutely, as the example config is relative to its
+        # own directory
+        cls.args = em_parsing.parsing_and_logging(
+            em_parsing.multi_wavelength_analysis_parser,
+            [
+                str(EXAMPLE_CONFIG),
+                "--em-model", KILONOVA_MODEL,
+                "--em-transient-class", KILONOVA_TRANSIENT_CLASS,
+                "--prior", str(KILONOVA_PRIOR),
+                "--outdir", str(cls.outdir),
+            ],
+        )  # fmt: skip
+        cls.sub_runs = {}
+        cls.injections = {}
+        for label, changes in sub_run_changes(cls.args.label, cls.args.multi):
+            run_args = sub_run_args(cls.args, label, changes)
+            _, _, injection = analysis.analysis_setup(run_args)
+            cls.sub_runs[label] = run_args
+            cls.injections[label] = injection
+
+    def label(self, name):
+        return f"{self.args.label}_{name}"
+
+    def test_every_sub_run_injects_its_seeded_prior_draw(self):
+        for label, run_args in self.sub_runs.items():
+            draw = injection_from_prior(run_args)
+            assert self.injections[label] == pytest.approx(draw)
+            assert (self.outdir / f"{label}_lc.json").is_file()
+
+    def test_another_seed_injects_another_draw(self):
+        reference = self.injections[self.label(self.reference_run)]
+        reseeded = self.injections[self.label(self.reseeded_run)]
+        assert reseeded != pytest.approx(reference)
 
 
 class TestBolometricSetup(AnalysisTestsContainer):
@@ -265,8 +303,6 @@ class TestBolometricSetup(AnalysisTestsContainer):
 
     @classmethod
     def setup_class(cls):
-        cls.outdir.mkdir(parents=True, exist_ok=True)
-
         # generate a synthetic light curve from the model itself, rather
         # than fabricating luminosities by hand
         injection_model = SimpleBolometricLightCurveModel(model="Arnett")

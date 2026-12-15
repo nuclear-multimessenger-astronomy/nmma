@@ -8,11 +8,7 @@ from arviz import hdi
 from bilby.core.likelihood import Likelihood
 from bilby.gw.prior import PriorDict
 
-from ..core.base import (
-    NMMALikelihood,
-    bilby_sampling,
-    check_priors_and_likelihood_for_nmma,
-)
+from ..core.base import NMMALikelihood, check_priors_and_likelihood_for_nmma
 from ..core.constants import geom_msun_km
 from ..core.conversion import (
     BNSEjectaFitting,
@@ -21,6 +17,7 @@ from ..core.conversion import (
     chirp_mass_and_eta_to_component_masses,
 )
 from ..core.parsing import nmma_base_parsing
+from ..core.runners import bilby_sampling
 from ..eos.eos_likelihood import setup_tabulated_eos_priors
 from ..eos.eos_processing import EoSConverter, TabulatedEoSGenerator
 from .parser import resampling_parser
@@ -331,7 +328,8 @@ def setup_resampling_priors(GWprior, EMprior, eos_counts, withNSBH):
 
 def main_resampling(args=None):
     """
-    Run the GW-EM resampling from the parsed arguments via ``bilby_sampling``.
+    Entry point of the ``gwem-resampling`` command: parse the arguments (if not
+    given) and run ``gwem_resampling``.
 
     Parameters
     ----------
@@ -345,6 +343,23 @@ def main_resampling(args=None):
     """
     if args is None:
         args = nmma_base_parsing(resampling_parser)
+    return gwem_resampling(args)
+
+
+def gwem_resampling(args):
+    """
+    Resample the GW and EM posteriors jointly over the tabulated EOSs, via
+    ``bilby_sampling``.
+
+    Parameters
+    ----------
+    args : argparse.Namespace
+        Parsed by ``resampling_parser``.
+
+    Returns
+    -------
+    bilby.core.result.Result or None
+    """
     Path(args.outdir).mkdir(parents=True, exist_ok=True)
 
     GWsamples = pd.read_csv(args.GWsamples, header=0, delimiter=" ")

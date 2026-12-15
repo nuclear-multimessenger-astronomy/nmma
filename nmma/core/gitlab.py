@@ -419,6 +419,7 @@ def get_parser():
     )
     parser.add_argument(
         "--filters",
+        nargs="*",
         help="A comma seperated list of filters to use (e.g. g,r,i). If none is provided, will use all the filters available",
     )
     parser.add_argument(
@@ -453,12 +454,11 @@ def main(args=None):
             models_home=args.svd_path if args.svd_path not in [None, ""] else None
         )
 
-    filters = []
-    if args.filters not in [None, ""]:
-        try:
-            filters = args.filters.split(",")
-        except AttributeError:
-            pass
+    filters = args.filters
+    if filters in [None, ""]:
+        filters = []
+    elif isinstance(filters, str):
+        filters = filters.split(",")
 
     if args.model in [None, ""]:
         raise ValueError("a model must be specified with --model")

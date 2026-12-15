@@ -460,6 +460,7 @@ def modified_em_prior_parsing(parser):
     mod_em_prior_parser.add_argument(
         "--em-error-budget",
         "--kilonova-error",
+        type=yaml_parse,
         help="Additional statistical error (mag) to be introduced in each filter,"
         " can be passed as list or dict. Will only be used if em_syserr is not given in prior",
     )
@@ -746,39 +747,4 @@ def lc_grid_parser(parser):
     parser.add_argument(
         "--random-seed", type=int, default=42, help="Random seed for numpy"
     )
-    return parser
-
-
-def multi_config_parser(parser):
-    """Build the parser of the ``multi-config-analysis`` command."""
-
-    parser.description = "Multi config analysis script for NMMA."
-
-    parser.add_argument(
-        "--config", help="Name of the configuration file containing parameter values."
-    )
-    parser.add_argument(
-        "--parallel", action="store_true", help="To run multiple configs in parallel"
-    )
-    parser.add_argument(
-        "-p",
-        "--process",
-        type=int,
-        help=(
-            "No of processess each configuration should have. \n "
-            "If --parallel is set then process will be divided equally among all configs,\n "
-            "else each config will run sequentially with given no of process. Strictly required if  --process-per-config is not given"
-        ),
-    )
-    parser.add_argument(
-        "--process-per-config",
-        type=int,
-        help=(
-            "If multiple configurations are given, how many MPI process should be assigned to each configuration. In the yaml"
-            " file, indicate the number of process for each configuration with the key 'process-per-config'. If not given, all"
-            " configurations will be run depending on the state and value of --parallel and --process. This takes precedence"
-            " over --process"
-        ),
-    )
-
     return parser

@@ -40,6 +40,14 @@ def setup_logger(log_level="INFO", outdir=Path.cwd(), label=None):
         )
         stream_handler.setLevel(level)
         logger.addHandler(stream_handler)
+    for handler in [h for h in logger.handlers if isinstance(h, logging.FileHandler)]:
+        if (
+            label
+            and Path(handler.baseFilename) != Path(outdir, f"{label}.log").absolute()
+        ):
+            # another run of this process, e.g. of a sweep, logs to its own file
+            logger.removeHandler(handler)
+            handler.close()
     if not any([isinstance(h, logging.FileHandler) for h in logger.handlers]):
         outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)
@@ -131,6 +139,10 @@ def read_injection_file(file):
         inj_file = file.injection_file
     else:
         inj_file = file
+    suffix = Path(inj_file).suffix
+    if suffix in (".dat", ".csv"):
+        # plain tables of injections, e.g. from GW simulations
+        return pd.read_csv(inj_file, sep=r"\s+" if suffix == ".dat" else ",")
     with open(inj_file, "r") as f:
         injection_dict = json.load(f, object_hook=decode_bilby_json)
     return injection_dict["injections"]
@@ -243,7 +255,6 @@ def read_bestfit_from_posterior(args, mode="max_likelihood", return_posterior=Fa
         )
     bestfit_params = bestfit.to_dict()
     bestfit_idx = bestfit.name
-    print(f"Best fit parameters: {str(bestfit_params)}\nBest fit index: {bestfit_idx}")
     bestfit_params["best_fit_index"] = int(bestfit_idx)
 
     return (bestfit_params, posterior_samples) if return_posterior else bestfit_params

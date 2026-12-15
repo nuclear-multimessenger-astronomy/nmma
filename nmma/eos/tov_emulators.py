@@ -145,6 +145,11 @@ class TOVEmulator:
         """Emulator from a file written by ``EmulatorFile.write``."""
         return cls.from_file(EmulatorFile.read(path), dtype)
 
+    @property
+    def n_inputs(self) -> int:
+        """Number of micro parameters the network expects."""
+        return self.weights[0].shape[0]
+
     def predict(self, params: np.ndarray) -> np.ndarray:
         """Network output [R grid, ln(Lambda) grid, M_tov] for micro parameters of
         shape (..., n_params)."""

@@ -14,9 +14,7 @@ from ..core.conversion import (
 )
 from ..core.parsing import (
     nmma_base_parsing,
-    parsing_and_logging,
     process_multi_condition_string,
-    slurm_setup_parser,
 )
 from ..core.utils import read_injection_file, rejection_sample, set_filename
 from ..em import lightcurve_handling as lch, utils
@@ -823,10 +821,6 @@ class NMMAInjectionCreator(InjectionCreator):
             etc.) added.
         """
 
-        # FIXME Weizmann: KilonovaEjectaFitting has no __init__ taking a
-        # dataframe argument (only __call__); this raised
-        # TypeError: KilonovaEjectaFitting() takes no arguments.
-        # Instantiate first, then call on the dataframe.
         return KilonovaEjectaFitting()(dataframe)
 
     # ------------- Legacy functions ----------------#
@@ -837,14 +831,6 @@ class NMMAInjectionCreator(InjectionCreator):
         (ligolw sim_inspiral table), '.dat' (tab-separated), or '.ecsv'
         file and derives spin-frame/precession parameters via
         lalsimulation's SimInspiralTransformPrecessingWvf2PE.
-
-        Note: '.xml.gz' is listed as a supported suffix here and in
-        `handle_incomplete_injection_file`, but `Path.suffix` only ever
-        returns the last extension component ('.gz'), so that branch is
-        currently unreachable -- a real .xml.gz file raises ValueError
-        instead of being read. Also, the ligo.lw import check below runs
-        unconditionally, so it raises ImportError even for '.dat'/'.ecsv'
-        files that never touch ligo.lw.
 
         Parameters
         ----------
@@ -861,14 +847,6 @@ class NMMAInjectionCreator(InjectionCreator):
         pandas.DataFrame
             One row per table entry, with mass_1 >= mass_2 enforced.
 
-        Raises
-        ------
-        ImportError
-            If `ligo.lw` isn't installed -- raised regardless of the
-            file's actual suffix (see note above).
-        ValueError
-            If `injection_file`'s suffix isn't recognized -- in practice
-            only '.xml', '.dat', and '.ecsv' ever match (see note above).
         """
 
         # legacy imports
@@ -878,7 +856,7 @@ class NMMAInjectionCreator(InjectionCreator):
             SimInspiralTransformPrecessingWvf2PE as lalsim_conversion,
         )
 
-        if injection_file.suffix in (".xml", ".xml.gz"):
+        if injection_file.suffix in (".xml", ".gz"):
             table = Table.read(injection_file, tablename="sim_inspiral")
         elif injection_file.suffix == ".dat":
             table = Table.read(injection_file, format="csv", delimiter="\t")
@@ -959,42 +937,6 @@ class NMMAInjectionCreator(InjectionCreator):
 
         injection_values = pd.DataFrame.from_dict(injection_values)
         return injection_values
-
-
-def multi_run_setup():
-    """CLI entrypoint: expand an injection file into one SLURM run dir per injection.
-
-    Parses via `slurm_setup_parser`, builds an `NMMAInjectionCreator`
-    from an existing --injection-file, and for each row writes
-    outdir/<index>/injection.prior, a copy of --analysis-file with
-    PRIOR/OUTDIR/INJOUT/INJNUM placeholders substituted, saved as
-    outdir/<index>/inference.sh.
-    """
-
-    args = parsing_and_logging(slurm_setup_parser)
-    injection_creator = NMMAInjectionCreator(args)
-    dataframe = injection_creator.generate_prelim_dataframe()
-
-    for index, _ in dataframe.iterrows():
-        outdir = Path(args.outdir, str(index))
-        outdir.mkdir(parents=True, exist_ok=True)
-        injection_creator.priors.to_file(outdir, label="injection")
-        with open(args.analysis_file, "r") as file:
-            analysis = file.read()
-
-        for key, data in zip(
-            ("PRIOR", "OUTDIR", "INJOUT", "INJNUM"),
-            (
-                outdir / "injection.prior",
-                outdir,
-                outdir / "lc.csv",
-                index,
-            ),
-        ):
-            analysis = analysis.replace(key, str(data))
-
-        with open(outdir / "inference.sh", "w") as file:
-            file.write(analysis)
 
 
 # ------------------------------ UTILS ------------------------------#
