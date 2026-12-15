@@ -17,6 +17,7 @@ class TestSetupLogger:
     """Check log-level parsing and the connection to bilby"""
 
     label = "test_run"
+    next_label = "next_run"
 
     def setup_method(self):
         """
@@ -76,6 +77,14 @@ class TestSetupLogger:
         assert self.bilby_logger.level == logging.ERROR
         for handler in self.bilby_logger.handlers:
             assert handler.level == logging.ERROR
+
+    def test_a_new_label_logs_to_its_own_file(self):
+        utils.setup_logger(outdir=self.outdir, label=self.label)
+        utils.setup_logger(outdir=self.outdir, label=self.next_label)
+        self.nmma_logger.info("logged for the next run")
+
+        assert "next run" in (self.outdir / f"{self.next_label}.log").read_text()
+        assert "next run" not in (self.outdir / f"{self.label}.log").read_text()
 
 
 class TestReadTriggerTime:

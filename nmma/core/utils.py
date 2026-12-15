@@ -40,6 +40,14 @@ def setup_logger(log_level="INFO", outdir=Path.cwd(), label=None):
         )
         stream_handler.setLevel(level)
         logger.addHandler(stream_handler)
+    for handler in [h for h in logger.handlers if isinstance(h, logging.FileHandler)]:
+        if (
+            label
+            and Path(handler.baseFilename) != Path(outdir, f"{label}.log").absolute()
+        ):
+            # another run of this process, e.g. of a sweep, logs to its own file
+            logger.removeHandler(handler)
+            handler.close()
     if not any([isinstance(h, logging.FileHandler) for h in logger.handlers]):
         outdir = Path(outdir)
         outdir.mkdir(parents=True, exist_ok=True)

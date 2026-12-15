@@ -89,7 +89,37 @@ def nmma_base_parsing(parsing_func, cli_args=None, return_parser=False):
         cli_args = list(cli_args)
 
     parser, cli_args = check_for_config(cli_args)
+    parser = sweep_parsing(parser)
+    parser.add_argument(
+        "--independent-runs",
+        action="store_true",
+        help="Under MPI, run the sub-runs of --multi/--matrix independently, one "
+        "process each, instead of one after another with all processes.",
+    )
 
+    if isinstance(parsing_func, (list, tuple)):
+        for pars_func in tuple(parsing_func):
+            parser = pars_func(parser)
+    else:
+        parser = parsing_func(parser)
+    if return_parser:
+        return parser
+    return parser.parse_args(cli_args)
+
+
+def sweep_parsing(parser):
+    """Add the CLI args of a sweep over several runs: ``--multi``,
+    ``--matrix``, ``--per-injection`` and ``--bash-template``.
+
+    Parameters
+    ----------
+    parser: argparse.ArgumentParser
+
+    Returns
+    -------
+    argparse.ArgumentParser
+        The same parser, with the arguments added.
+    """
     parser.add_argument(
         "--multi",
         type=yaml_parse,
@@ -107,31 +137,18 @@ def nmma_base_parsing(parsing_func, cli_args=None, return_parser=False):
         "--per-injection",
         action="store_true",
         help="Run every injection of --injection-file as a sub-run of its own "
-        "(crossed with --multi/--matrix); written sub-runs go to "
-        "<outdir>/<injection-num>.",
+        "(crossed with --multi/--matrix), in <outdir>/<injection-num>, if written "
+        "or generated.",
     )
     parser.add_argument(
         "--bash-template",
         help="Script template (e.g. for SLURM) to write each sub-run of --multi/"
         "--matrix/--per-injection to its outdir as a config and a script instead "
         "of running it; {{config}}, {{label}} and {{outdir}} in the template are "
-        "replaced. Requires a config file as first argument.",
+        "replaced. Requires a config file as first argument. In nmma-generation, "
+        "the scripts run the analysis of each sub-run (nmma-analysis {{config}}).",
     )
-    parser.add_argument(
-        "--independent-runs",
-        action="store_true",
-        help="Under MPI, run the sub-runs of --multi/--matrix independently, one "
-        "process each, instead of one after another with all processes.",
-    )
-
-    if isinstance(parsing_func, (list, tuple)):
-        for pars_func in tuple(parsing_func):
-            parser = pars_func(parser)
-    else:
-        parser = parsing_func(parser)
-    if return_parser:
-        return parser
-    return parser.parse_args(cli_args)
+    return parser
 
 
 def check_for_config(cli_args, parents=[], drop_config=True, **parser_kwargs):

@@ -22,7 +22,7 @@ if rank != 0:
 from bilby.core.prior import PriorDict
 
 from ..core.parsing import PARALLEL_SAMPLERS
-from ..core.runners import bilby_sampling, pbilby_sampling
+from ..core.runners import bilby_sampling, merged_changes, pbilby_sampling
 from ..core.utils import logger
 from .joint_likelihood import MultiMessengerLikelihood
 from .multi_parsing import parse_analysis_args
@@ -87,10 +87,7 @@ def find_data_dump(
 def changed_args(args: Namespace, changes: dict) -> Namespace:
     """A copy of ``args`` with ``changes`` applied; ``sampler_kwargs`` are
     updated instead of replaced."""
-    sampler_kwargs = dict(getattr(args, "sampler_kwargs", None) or {})
-    sampler_kwargs |= changes.get("sampler_kwargs", {})
-    changes["sampler_kwargs"] = sampler_kwargs
-    return Namespace(**vars(args) | changes)
+    return Namespace(**merged_changes(vars(args), changes))
 
 
 def analysis_runner(data_dump: dict, **changes):

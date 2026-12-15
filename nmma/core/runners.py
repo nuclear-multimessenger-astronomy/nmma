@@ -27,8 +27,12 @@ from .parsing import (
     PARALLEL_SAMPLERS,
     nmma_base_parsing,
     single_messenger_analysis_parsing,
+    yaml_parse,
 )
 from .utils import logger, read_injection_file
+
+# arguments controlling a sweep, left out of the configs and args of its sub-runs
+SWEEP_ARGS = ("multi", "matrix", "per_injection", "bash_template", "independent_runs")
 
 
 # setup runs with args
@@ -52,26 +56,22 @@ def multi_analysis_loop(args, analysis_setup):
         Builds one run's priors, likelihood, and injection parameters
         from its (possibly modified) args.
 
+    Changes of the sweep that are not arguments of ``args``, e.g.
+    ``n_active``, are settings of the sampler, updating ``sampler_kwargs``.
+
     Returns
     -------
     bilby.core.result.Result or None
         From the last sub-run of this process; None if it ran none, or the
         sub-runs were only written.
 
-    Raises
-    ------
-    KeyError
-        If the sweep changes an argument that ``args`` does not have.
     """
-    matrix = getattr(args, "matrix", None)
-    if getattr(args, "per_injection", False):
-        # one sub-run per row of the injection file, crossed with any other sweep
-        n_injections = len(read_injection_file(args))
-        matrix = (matrix or {}) | {"injection_num": list(range(n_injections))}
-    runs = sub_run_changes(args.label, getattr(args, "multi", None), matrix)
-    unknown = {key for _, changes in runs for key in changes} - set(vars(args))
-    if unknown:
-        raise KeyError(f"{sorted(unknown)} not known arguments... please remove")
+    runs = [
+        (label, with_sampler_kwargs(changes, vars(args)))
+        for label, changes in sub_run_changes(
+            args.label, getattr(args, "multi", None), sweep_matrix(args)
+        )
+    ]
     if getattr(args, "bash_template", None):
         write_sub_runs(args, runs)
         return None
@@ -110,6 +110,47 @@ def multi_analysis_loop(args, analysis_setup):
     return out
 
 
+def sweep_matrix(args, injection_key: str = "injection_num") -> dict | None:
+    """The ``matrix`` of ``args``, with ``per_injection`` crossed with one
+    sub-run per row of the injection file, selected by ``injection_key``."""
+    matrix = getattr(args, "matrix", None)
+    if not getattr(args, "per_injection", False):
+        return matrix
+    n_injections = len(read_injection_file(args))
+    return (matrix or {}) | {injection_key: list(range(n_injections))}
+
+
+def split_sweep(multi, matrix, is_cheap) -> tuple[tuple, tuple]:
+    """Split a sweep into the part changing arguments that are expensive to
+    set up and the part changing only cheap ones, by ``is_cheap(name)``.
+
+    The arguments of ``matrix`` are split one by one; ``multi`` stays whole
+    and is cheap only if all its runs change cheap arguments only.
+
+    Parameters
+    ----------
+    multi: dict or None
+        See ``sub_run_changes``.
+    matrix: dict or None
+        See ``sub_run_changes``.
+    is_cheap: callable
+        Whether an argument, by its Namespace name, is cheap.
+
+    Returns
+    -------
+    tuple of tuple
+        ``(multi, matrix)`` of the expensive and of the cheap part, each
+        None where empty.
+    """
+    multi_keys = {key for _, changes in multi_variants(multi or {}) for key in changes}
+    cheap_multi = multi if multi and all(map(is_cheap, multi_keys)) else None
+    matrix = matrix or {}
+    cheap_matrix = {k: v for k, v in matrix.items() if is_cheap(argument_name(k))}
+    expensive_matrix = {k: v for k, v in matrix.items() if k not in cheap_matrix}
+    expensive = (None if cheap_multi else multi or None, expensive_matrix or None)
+    return expensive, (cheap_multi, cheap_matrix or None)
+
+
 def sub_run_changes(label, multi=None, matrix=None) -> list[tuple[str, dict]]:
     """Label and argument changes of each sub-run of a sweep.
 
@@ -138,7 +179,7 @@ def sub_run_changes(label, multi=None, matrix=None) -> list[tuple[str, dict]]:
         runs = [(label + suffix, changes) for suffix, changes in multi_variants(multi)]
     if matrix:
         runs = [
-            (run_label + suffix, run_changes | changes)
+            (run_label + suffix, merged_changes(run_changes, changes))
             for run_label, run_changes in runs
             for suffix, changes in matrix_variants(matrix)
         ]
@@ -225,22 +266,31 @@ def write_sub_runs(args, runs: list[tuple[str, dict]]) -> list[Path]:
         config = (outdir / f"{label}.yaml").resolve()
         with open(config, "w") as f:
             yaml.safe_dump(sub_run_config(base, label, changes), f, sort_keys=False)
-        bash_script = bash_template
-        tokens = {"config": config, "label": label, "outdir": outdir}
-        for token, value in tokens.items():
-            bash_script = bash_script.replace(f"{{{{{token}}}}}", str(value))
-        script = outdir / f"{label}.sh"
-        script.write_text(bash_script)
-        scripts.append(script)
+        scripts.append(write_bash_script(bash_template, config, label, outdir))
     return scripts
 
 
-def sub_run_outdir(outdir: str, changes: dict) -> Path:
+def write_bash_script(bash_template: str, config: Path, label: str, outdir: Path):
+    """Write ``<outdir>/<label>.sh``: the ``bash_template`` with ``{{config}}``,
+    ``{{label}}`` and ``{{outdir}}`` replaced; returns its path."""
+    bash_script = bash_template
+    tokens = {"config": config, "label": label, "outdir": outdir}
+    for token, value in tokens.items():
+        bash_script = bash_script.replace(f"{{{{{token}}}}}", str(value))
+    script = Path(outdir) / f"{label}.sh"
+    script.write_text(bash_script)
+    return script
+
+
+def sub_run_outdir(
+    outdir: str, changes: dict, injection_key: str = "injection_num"
+) -> Path:
     """Outdir of a sub-run: its own, if the sweep changes it, else ``outdir``;
-    within it ``<injection_num>/``, if the sweep changes the injection."""
+    within it ``<injection>/``, if the sweep changes the injection, selected
+    by ``injection_key``."""
     run_outdir = Path(changes.get("outdir", outdir))
-    if "injection_num" in changes:
-        return run_outdir / str(changes["injection_num"])
+    if injection_key in changes:
+        return run_outdir / str(changes[injection_key])
     return run_outdir
 
 
@@ -248,28 +298,50 @@ def sub_run_config(base: dict, label: str, changes: dict) -> dict:
     """The ``base`` config with the sweep arguments removed, and the ``label`` and
     argument ``changes`` of a sub-run applied, under the spelling of the base
     config where it has the argument."""
-    # arguments controlling a sweep, left out of the configs of its sub-runs
-    sweep_args = (
-        "multi",
-        "matrix",
-        "per_injection",
-        "bash_template",
-        "independent_runs",
-    )
-    config = {k: v for k, v in base.items() if argument_name(k) not in sweep_args}
+    config = {k: v for k, v in base.items() if argument_name(k) not in SWEEP_ARGS}
     spelling = {argument_name(key): key for key in config}
-    for key, value in ({"label": label} | changes).items():
-        config[spelling.get(key, key.replace("_", "-"))] = value
-    return config
+    named = {argument_name(key): value for key, value in config.items()}
+    if "sampler_kwargs" in changes and isinstance(named.get("sampler_kwargs"), str):
+        # given as a string in the config, as on the command line
+        named["sampler_kwargs"] = yaml_parse(named["sampler_kwargs"])
+    merged = merged_changes(named, {"label": label} | changes)
+    return {
+        spelling.get(key, key.replace("_", "-")): value for key, value in merged.items()
+    }
 
 
 def sub_run_args(args, label: str, changes: dict):
-    "A copy of ``args`` with the ``label`` and argument ``changes`` of a sub-run"
+    """A copy of ``args`` with the ``label`` and argument ``changes`` of a
+    sub-run applied (see ``merged_changes``)"""
     run_args = deepcopy(args)
-    run_args.label = label
-    for key, value in changes.items():
-        setattr(run_args, key, value)
+    for key, value in merged_changes(vars(args), changes | {"label": label}).items():
+        setattr(run_args, key, deepcopy(value))
     return run_args
+
+
+def merged_changes(base: dict, changes: dict) -> dict:
+    """``base`` updated by ``changes``; ``sampler_kwargs`` are updated
+    instead of replaced, with dashes in their keys as underscores."""
+    merged = base | changes
+    if "sampler_kwargs" in changes:
+        # the changed settings come last, so they win over another spelling
+        sampler_kwargs = (base.get("sampler_kwargs") or {}) | (
+            changes["sampler_kwargs"] or {}
+        )
+        merged["sampler_kwargs"] = {
+            argument_name(k): v for k, v in sampler_kwargs.items()
+        }
+    return merged
+
+
+def with_sampler_kwargs(changes: dict, known) -> dict:
+    """``changes`` with those not of a ``known`` argument moved into
+    ``sampler_kwargs``, as settings of the sampler (see ``merged_changes``)."""
+    sampler_settings = {k: v for k, v in changes.items() if k not in known}
+    if not sampler_settings:
+        return changes
+    known_changes = {k: v for k, v in changes.items() if k in known}
+    return merged_changes(known_changes, {"sampler_kwargs": sampler_settings})
 
 
 def distribute_sub_runs(sub_runs: list, rank: int, size: int, independent: bool):

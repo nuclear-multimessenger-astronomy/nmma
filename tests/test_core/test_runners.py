@@ -22,6 +22,7 @@ from nmma.core.runners import (
     init_pool_worker,
     multi_analysis_loop,
     pbilby_sampling,
+    split_sweep,
     sub_run_args,
     sub_run_changes,
 )
@@ -201,11 +202,14 @@ class TestMultiAnalysisLoop:
     swept_values = [100, 200, 300]
     matrix = {"sampler": ["dynesty", "pocomc"], "nlive": [100, 200]}
     long_value = "a_value_much_longer_than_twenty_characters"
-    unknown_argument = "not_an_argument"
+    sampler_matrix = {"n_active": [128, 256, 512], "pytorch_threads": [1, 4, 8]}
     n_ranks = 2
     rank = 1
     named_run = "seed_43"
     n_injections = 3
+    stored_sampler_kwargs = {"n_active": 16, "n_total": 64}
+    multi_sampler_kwargs = {"n_total": 128}
+    matrix_sampler_kwargs = [{"n_active": 32}, {"flow_passes": 3}]
     template = (
         "#!/bin/bash\n#SBATCH --job-name={{label}}\n"
         "mpirun lightcurve-analysis {{config}} # results in {{outdir}}\n"
@@ -302,10 +306,58 @@ class TestMultiAnalysisLoop:
             {"generation_seed": 43, "sampler": "pocomc"},
         )
 
-    def test_unknown_arguments_are_rejected_before_any_run(self):
-        self.args.multi = {self.unknown_argument: self.swept_values}
-        with pytest.raises(KeyError):
-            multi_analysis_loop(self.args, analysis_setup=None)
+    def test_split_sweep_splits_the_matrix_by_argument(self):
+        cheap = {self.swept_argument}
+        expensive_sweep, cheap_sweep = split_sweep(
+            None, self.matrix, cheap.__contains__
+        )
+        assert expensive_sweep == (None, {"sampler": self.matrix["sampler"]})
+        assert cheap_sweep == (None, {"nlive": self.matrix["nlive"]})
+
+    def test_split_sweep_keeps_multi_whole(self):
+        cheap = {self.swept_argument, "generation_seed"}
+        # the runs of named_runs also change em_error_budget and filters
+        mixed_split = split_sweep(self.named_runs, None, cheap.__contains__)
+        assert mixed_split == ((self.named_runs, None), (None, None))
+        cheap_multi = {self.swept_argument: self.swept_values}
+        cheap_split = split_sweep(cheap_multi, None, cheap.__contains__)
+        assert cheap_split == ((None, None), (cheap_multi, None))
+
+    def test_sweep_of_unknown_arguments_sweeps_sampler_kwargs(
+        self, tmp_path, monkeypatch
+    ):
+        monkeypatch.chdir(tmp_path)
+        template = tmp_path / "template.sh"
+        template.write_text(self.template)
+        self.base_config = {
+            key: value for key, value in self.base_config.items() if key != "multi"
+        }
+        settings = {
+            "bash-template": str(template),
+            "matrix": self.sampler_matrix,
+            "sampler-kwargs": self.stored_sampler_kwargs,
+        }
+        base = self.copy_example_config(tmp_path, **settings)
+        multi_analysis_loop(parse_analysis_args([str(base)]), analysis_setup=None)
+
+        written = [
+            yaml.safe_load(config.read_text())["sampler-kwargs"]
+            for config in Path(self.base_config["outdir"]).glob("*.yaml")
+        ]
+        expected = [
+            self.stored_sampler_kwargs | dict(n_active=n_active, pytorch_threads=n)
+            for n_active in self.sampler_matrix["n_active"]
+            for n in self.sampler_matrix["pytorch_threads"]
+        ]
+        assert sorted(written, key=str) == sorted(expected, key=str)
+
+    def test_dashes_in_sampler_kwargs_are_underscores(self):
+        self.args.sampler_kwargs = self.stored_sampler_kwargs
+        changes = {"sampler_kwargs": {"n-active": self.sampler_matrix["n_active"][0]}}
+        run_args = sub_run_args(self.args, self.label, changes)
+        assert run_args.sampler_kwargs == self.stored_sampler_kwargs | {
+            "n_active": self.sampler_matrix["n_active"][0]
+        }
 
     def test_sub_run_args_are_changed_copies(self):
         changes = {self.swept_argument: self.swept_values[0]}
@@ -314,6 +366,24 @@ class TestMultiAnalysisLoop:
         assert run_args.nlive == self.swept_values[0]
         assert self.args.label == self.label
         assert self.args.nlive != self.swept_values[0]
+
+    def test_sub_run_sampler_kwargs_are_merged(self):
+        self.args.sampler_kwargs = self.stored_sampler_kwargs
+        changes = {"sampler_kwargs": self.multi_sampler_kwargs}
+        run_args = sub_run_args(self.args, f"{self.label}_0", changes)
+        assert run_args.sampler_kwargs == (
+            self.stored_sampler_kwargs | self.multi_sampler_kwargs
+        )
+        assert self.args.sampler_kwargs == self.stored_sampler_kwargs
+
+    def test_sampler_kwargs_of_multi_and_matrix_are_merged(self):
+        multi = {"larger": {"sampler-kwargs": self.multi_sampler_kwargs}}
+        matrix = {"sampler-kwargs": self.matrix_sampler_kwargs}
+        runs = sub_run_changes(self.label, multi, matrix)
+        assert [changes for _, changes in runs] == [
+            {"sampler_kwargs": self.multi_sampler_kwargs | matrix_kwargs}
+            for matrix_kwargs in self.matrix_sampler_kwargs
+        ]
 
     def test_independent_runs_are_dealt_out_to_the_ranks(self):
         sub_runs = [
@@ -379,6 +449,26 @@ class TestMultiAnalysisLoop:
             assert written.injection is True
             assert written.multi is None
             assert written.bash_template is None
+
+    def test_written_sampler_kwargs_are_merged(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        template = tmp_path / "template.sh"
+        template.write_text(self.template)
+        multi = {"larger": {"sampler-kwargs": self.multi_sampler_kwargs}}
+        settings = {
+            "bash-template": str(template),
+            "multi": multi,
+            # a string, as the sampler settings are given on the command line
+            "sampler-kwargs": yaml.safe_dump(self.stored_sampler_kwargs),
+        }
+        base = self.copy_example_config(tmp_path, **settings)
+        multi_analysis_loop(parse_analysis_args([str(base)]), analysis_setup=None)
+
+        label = f"{self.base_config['label']}_larger"
+        written = yaml.safe_load(self.written_config(label).read_text())
+        assert written["sampler-kwargs"] == (
+            self.stored_sampler_kwargs | self.multi_sampler_kwargs
+        )
 
     def test_per_injection_writes_each_injection_to_its_own_outdir(
         self, tmp_path, monkeypatch

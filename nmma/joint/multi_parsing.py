@@ -9,8 +9,10 @@ from nmma.core.parsing import (
     base_analysis_parsing,
     check_for_config,
     sampling_parsing,
+    sweep_parsing,
     yaml_parse,
 )
+from nmma.core.runners import with_sampler_kwargs
 from nmma.em.em_parsing import em_analysis_parsing
 from nmma.eos.eos_parsing import eos_parsing, tabulated_eos_parsing
 from nmma.gw.gw_parsing import gw_parsing
@@ -184,6 +186,7 @@ def create_nmma_generation_parser():
     generation_parser = tabulated_eos_parsing(generation_parser)
     generation_parser = eos_parsing(generation_parser)
     generation_parser = main_analysis_parsing(generation_parser)
+    generation_parser = sweep_parsing(generation_parser)
     return generation_parser
 
 
@@ -262,11 +265,9 @@ def parse_analysis_args(cli_args=[]) -> dict:
     if "outdir" not in args:
         raise ValueError("Give the outdir, data dump or config of a run.")
     changes = {k: v for k, v in vars(args).items() if k != "base_config"}
-    # pass unknown options as sampler_kwargs
-    unknown_kwargs = unknown_to_skwargs(unknown)
-    if unknown_kwargs:
-        changes["sampler_kwargs"] = changes.get("sampler_kwargs", {}) | unknown_kwargs
-    return changes
+    # unknown options are settings of the sampler
+    known = {action.dest for action in analysis_parser._actions}
+    return with_sampler_kwargs(changes | unknown_to_skwargs(unknown), known)
 
 
 def unknown_to_skwargs(unknown) -> dict:
