@@ -286,21 +286,25 @@ class TestAnalysisSetupOfSweep:
 
     @pytest.mark.parametrize("error_model", list(ERROR_MODELS))
     def test_error_model_against_default(self, error_model):
-        args_with_default = copy.deepcopy(self.args)
+        label = self.label(self.reference_run)
+        run_args = self.sub_runs[label]
+        injection_parameters = self.injections[label]
+
+        args_with_default = copy.deepcopy(run_args)
         _, likelihood_with_default, _ = analysis.analysis_setup(args_with_default)
         log_l_with_default = likelihood_with_default.log_likelihood(
-            self.injection_parameters
+            injection_parameters
         )
 
-        args_with_test_model = copy.deepcopy(self.args)
+        args_with_test_model = copy.deepcopy(run_args)
         args_with_test_model.em_error_model = error_model
         _, likelihood_with_test_model, _ = analysis.analysis_setup(args_with_test_model)
         log_l_with_test_model = likelihood_with_test_model.log_likelihood(
-            self.injection_parameters
+            injection_parameters
         )
 
         # if default, is it the same as default?
-        if error_model == self.args.em_error_model:
+        if error_model == run_args.em_error_model:
             assert log_l_with_test_model == log_l_with_default
         # if not default is it different from the default?
         else:
